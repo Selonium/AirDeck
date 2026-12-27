@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
@@ -290,6 +291,78 @@ QQuickWindow *findMainWindow()
     return nullptr;
 }
 
+// Queries _NET_WORKAREA directly from the X11 root window because Qt's per-screen
+// availableGeometry() can return the full monitor rect on multi-monitor XWayland.
+QRect readX11Workarea()
+{
+    if (QGuiApplication::platformName() != QLatin1String("xcb") || !qApp) {
+        return {};
+    }
+    auto *x11 = qApp->nativeInterface<QNativeInterface::QX11Application>();
+    if (!x11) {
+        return {};
+    }
+    xcb_connection_t *conn = x11->connection();
+    if (!conn) {
+        return {};
+    }
+    const xcb_setup_t *setup = xcb_get_setup(conn);
+    const xcb_screen_iterator_t iter = xcb_setup_roots_iterator(setup);
+    if (!iter.rem || !iter.data) {
+        return {};
+    }
+    const xcb_atom_t atom = internAtom(conn, "_NET_WORKAREA");
+    if (atom == XCB_ATOM_NONE) {
+        return {};
+    }
+    xcb_get_property_cookie_t cookie = xcb_get_property(conn, 0, iter.data->root, atom, XCB_ATOM_CARDINAL, 0, 4);
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(conn, cookie, nullptr);
+    if (!reply) {
+        return {};
+    }
+    QRect rect;
+    if (reply->type == XCB_ATOM_CARDINAL && reply->format == 32 && xcb_get_property_value_length(reply) >= 16) {
+        const auto *vals = static_cast<const std::uint32_t *>(xcb_get_property_value(reply));
+        if (vals[2] > 0 && vals[3] > 0) {
+            rect = QRect(static_cast<int>(vals[0]),
+                         static_cast<int>(vals[1]),
+                         static_cast<int>(vals[2]),
+                         static_cast<int>(vals[3]));
+        }
+    }
+    std::free(reply);
+    return rect;
+}
+
+// Detects whether KDE Plasma has a floating panel configured (plasmashellrc).
+// Floating panels sit ~8px further inward than the strut reported in _NET_WORKAREA.
+bool plasmaHasFloatingPanel()
+{
+    QString cfgDir = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (cfgDir.isEmpty()) {
+        cfgDir = QDir::homePath() + QStringLiteral("/.config");
+    }
+    QFile f(cfgDir + QStringLiteral("/plasmashellrc"));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    bool inPanel = false;
+    while (!f.atEnd()) {
+        const QByteArray line = f.readLine().trimmed();
+        if (line.startsWith('[')) {
+            inPanel = line.startsWith("[PlasmaViews][Panel ");
+            continue;
+        }
+        if (inPanel && line.startsWith("floating=")) {
+            const QByteArray val = line.mid(9).trimmed().toLower();
+            if (val == "1" || val == "true") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::int32_t airdeck_run()
@@ -360,12 +433,18 @@ void airdeck_place_at_tray(std::int32_t ax, std::int32_t ay, std::int32_t card_w
 
     const QRect full = screen->geometry();
     QRect avail = screen->availableGeometry().intersected(full);
+    const QRect workarea = readX11Workarea();
+    if (!workarea.isEmpty()) {
+        const QRect waScreen = workarea.intersected(full);
+        if (!waScreen.isEmpty()) {
+            avail = avail.isEmpty() ? waScreen : avail.intersected(waScreen);
+        }
+    }
     if (avail.isEmpty()) {
         avail = full;
     }
 
     constexpr int margin = 8;
-    constexpr int edgeGap = 3;
     const bool panelOnTop = (ay > 0)
         ? ((ay - full.y()) < full.height() / 2)
         : ((avail.top() - full.top()) > (full.bottom() - avail.bottom()));
@@ -376,9 +455,25 @@ void airdeck_place_at_tray(std::int32_t ax, std::int32_t ay, std::int32_t card_w
         const int maxX = std::max(minX, avail.right() - card_w - margin + 1);
         posX = std::clamp(ax - card_w / 2, minX, maxX);
     }
-    const int posY = panelOnTop
-        ? (avail.top() + edgeGap)
-        : (avail.bottom() - card_h - edgeGap + 1);
+
+    const bool floatingPanel = plasmaHasFloatingPanel();
+    const int floatPad = floatingPanel ? 8 : 0;
+    const int edgeGap = floatingPanel ? 6 : 4;
+
+    int posY = 0;
+    if (panelOnTop) {
+        int panelBottom = avail.top() + floatPad;
+        if (ay > 0 && ay < full.top() + full.height() / 2 && ay > panelBottom) {
+            panelBottom = ay;
+        }
+        posY = std::min(avail.bottom() - card_h - 4 + 1, panelBottom + edgeGap);
+    } else {
+        int panelTop = avail.bottom() + 1 - floatPad;
+        if (ay > full.top() + full.height() / 2 && ay < panelTop) {
+            panelTop = ay;
+        }
+        posY = std::max(avail.top() + 4, panelTop - card_h - edgeGap);
+    }
 
     win->setScreen(screen);
     win->setPosition(posX, posY);
