@@ -42,6 +42,18 @@ Because the interface is built from stock Qt Quick Controls and Kirigami compone
   ```
   *(Pass `QMAKE=/usr/bin/qmake6` when building on Debian/Ubuntu.)*
 
+## Install from GitHub Releases
+
+Prebuilt archives are published on [GitHub Releases](https://github.com/Selonium/AirDeck/releases) for all Linux architectures that support KDE Plasma 6: **`x86_64`**, **`aarch64`**, **`armv7`**, **`riscv64`**, and **`ppc64le`**.
+
+```bash
+tar -xzf airdeck-v0.1.0-linux-x86_64.tar.gz
+cd airdeck-v0.1.0-linux-x86_64
+./install.sh
+```
+
+*(Replace `x86_64` with your architecture, and make sure the runtime Qt 6 / Kirigami packages listed above are installed.)*
+
 ## Build & Install
 
 ```bash

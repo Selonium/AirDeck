@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0); defaults to Cargo.toml version'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            runs_on: ubuntu-24.04
+            qemu: false
+          - arch: aarch64
+            platform: linux/arm64
+            runs_on: ubuntu-24.04-arm
+            qemu: false
+          - arch: armv7
+            platform: linux/arm/v7
+            runs_on: ubuntu-24.04
+            qemu: true
+          - arch: riscv64
+            platform: linux/riscv64
+            runs_on: ubuntu-24.04
+            qemu: true
+          - arch: ppc64le
+            platform: linux/ppc64le
+            runs_on: ubuntu-24.04
+            qemu: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VER="$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Using release tag: ${TAG}"
+
+      - name: Set up QEMU (${{ matrix.platform }})
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ${{ matrix.platform }}
+
+      - name: Cache Cargo registry & git
+        uses: actions/cache@v4
+        with:
+          path: ~/.airdeck-cargo-cache
+          key: cargo-${{ matrix.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.arch }}-
+
+      - name: Build and package in Debian Trixie (${{ matrix.arch }})
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "$HOME/.airdeck-cargo-cache/registry" "$HOME/.airdeck-cargo-cache/git" "$GITHUB_WORKSPACE/dist"
+          docker run --rm \
+            --platform "$PLATFORM" \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$HOME/.airdeck-cargo-cache:/cargo-cache" \
+            -e "TAG=$TAG" \
+            -e "ARCH=$ARCH" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -w /src \
+            debian:trixie \
+            bash -euo pipefail -c '
+              trap "chown -R \"$HOST_UID:$HOST_GID\" /src/dist /cargo-cache 2>/dev/null || true" EXIT
+
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential cmake pkg-config curl ca-certificates \
+                qt6-base-dev qt6-declarative-dev libxcb1-dev libdbus-1-dev libgl-dev
+
+              export RUSTUP_HOME=/tmp/rustup
+              export CARGO_HOME=/tmp/cargo
+              mkdir -p "$CARGO_HOME"
+              ln -s /cargo-cache/registry "$CARGO_HOME/registry"
+              ln -s /cargo-cache/git "$CARGO_HOME/git"
+
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | \
+                sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              export PATH="$CARGO_HOME/bin:$PATH"
+              export QMAKE=/usr/bin/qmake6
+
+              rustc --version
+              cargo --version
+              cargo test --locked -p airdeck-core --target-dir /tmp/airdeck-target
+              cargo build --release --locked --target-dir /tmp/airdeck-target
+
+              strip /tmp/airdeck-target/release/airdeck /tmp/airdeck-target/release/airdeck-helper
+
+              PKG_NAME="airdeck-${TAG}-linux-${ARCH}"
+              STAGE="/tmp/stage/${PKG_NAME}"
+              mkdir -p "$STAGE"
+              cp /tmp/airdeck-target/release/airdeck "$STAGE/"
+              cp /tmp/airdeck-target/release/airdeck-helper "$STAGE/"
+              cp packaging/airdeck-helper.service "$STAGE/"
+              cp packaging/airdeck.desktop "$STAGE/"
+              cp packaging/99-airdeck-unmanaged.conf "$STAGE/"
+              cp packaging/install.sh "$STAGE/"
+              cp README.md "$STAGE/"
+              chmod 755 "$STAGE/airdeck" "$STAGE/airdeck-helper" "$STAGE/install.sh"
+
+              tar -C /tmp/stage -czf "/src/dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
+              ls -lh "/src/dist/${PKG_NAME}.tar.gz"
+            '
+
+      - name: Upload release archive (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: airdeck-${{ matrix.arch }}
+          path: dist/airdeck-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VER="$(grep -m1 '^version =' Cargo.toml | cut -d'"' -f2)"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum airdeck-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AirDeck ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*

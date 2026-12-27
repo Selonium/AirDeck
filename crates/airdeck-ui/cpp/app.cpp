@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -36,6 +37,10 @@ bool desktopStyleAvailable()
         QLibraryInfo::path(QLibraryInfo::QmlImportsPath),
         QStringLiteral("/usr/lib/qt6/qml"),
         QStringLiteral("/usr/lib/x86_64-linux-gnu/qt6/qml"),
+        QStringLiteral("/usr/lib/aarch64-linux-gnu/qt6/qml"),
+        QStringLiteral("/usr/lib/arm-linux-gnueabihf/qt6/qml"),
+        QStringLiteral("/usr/lib/riscv64-linux-gnu/qt6/qml"),
+        QStringLiteral("/usr/lib/powerpc64le-linux-gnu/qt6/qml"),
         QStringLiteral("/usr/lib64/qt6/qml"),
     };
     for (const QString &root : roots) {
