@@ -385,6 +385,9 @@ impl Controller {
                         self.update_rates(&info);
                         self.remember_country_of(&info.server_name);
                         self.phase = Phase::Connected(info);
+                        tokio::spawn(async {
+                            let _ = send_request(&HelperRequest::RefreshNow).await;
+                        });
                     }
                     Err(e) => {
                         self.reset_rates();
@@ -400,6 +403,9 @@ impl Controller {
                 self.reset_rates();
                 self.phase = Phase::Disconnected { error: None };
                 self.sync_tray();
+                tokio::spawn(async {
+                    let _ = send_request(&HelperRequest::RefreshNow).await;
+                });
                 self.spawn_probe();
             }
 

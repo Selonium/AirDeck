@@ -32,6 +32,7 @@ struct DaemonState {
     rules: Vec<BypassRule>,
     kill_switch: bool,
     allowed_vpn_ips: Vec<String>,
+    last_tun_ips: HashSet<IpAddr>,
     routing_active: bool,
     wan_interface: Option<String>,
     bypassed_pids: usize,
@@ -55,6 +56,7 @@ impl DaemonState {
             rules,
             kill_switch,
             allowed_vpn_ips: Vec::new(),
+            last_tun_ips: read_interface_ips("tun0"),
             routing_active: false,
             wan_interface: None,
             bypassed_pids: 0,
@@ -633,12 +635,239 @@ table inet airdeck_killswitch {{
     }
 }
 
+const AIRVPN_BOOTSTRAP_IPS: &[&str] = &[
+    "63.33.78.166",
+    "54.93.175.114",
+    "82.196.3.205",
+    "63.33.116.50",
+    "2a03:b0c0:0:1010::9b:c001",
+];
+
+fn is_link_local_or_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_public_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_unspecified()
+                && !is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_link_local
+                && !is_ula
+        }
+    }
+}
+
+fn parse_interface_ips(output: &str) -> HashSet<IpAddr> {
+    let mut ips = HashSet::new();
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            if tokens[i] == "inet" || tokens[i] == "inet6" {
+                let raw = tokens[i + 1].split('/').next().unwrap_or("");
+                if let Ok(ip) = raw.parse::<IpAddr>() {
+                    if !is_link_local_or_loopback(ip) {
+                        ips.insert(ip);
+                    }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    ips
+}
+
+fn read_interface_ips(dev: &str) -> HashSet<IpAddr> {
+    let Ok(out) = Command::new("ip")
+        .args(["-o", "addr", "show", "dev", dev])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    parse_interface_ips(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_host_port(addr: &str) -> Option<(IpAddr, u16)> {
+    let (host_raw, port_str) = addr.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let host = host_unbracketed.split('%').next().unwrap_or(host_unbracketed);
+    let ip = host.parse::<IpAddr>().ok()?;
+    Some((ip, port))
+}
+
+fn fmt_ss_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn should_flush_wan_socket(
+    local_ip: IpAddr,
+    peer_ip: IpAddr,
+    users_col: Option<&str>,
+    wan_ips: &HashSet<IpAddr>,
+    exempt_peers: &HashSet<IpAddr>,
+    bypass_pids: &HashSet<u32>,
+) -> bool {
+    if !wan_ips.contains(&local_ip) {
+        return false;
+    }
+    if !is_public_routable_ip(peer_ip) || exempt_peers.contains(&peer_ip) {
+        return false;
+    }
+    let Some(users) = users_col else {
+        // Leave kernel sockets (e.g. WireGuard tunnel) untouched.
+        return false;
+    };
+    if !users.contains("users:(") {
+        return false;
+    }
+    if users.contains("\"bluetit\"")
+        || users.contains("\"tailscaled\"")
+        || users.contains("\"openvpn\"")
+    {
+        return false;
+    }
+    if bypass_pids
+        .iter()
+        .any(|pid| users.contains(&format!("pid={pid},")))
+    {
+        return false;
+    }
+    true
+}
+
+/// Immediately kill sockets still bound to removed `tun0` IP(s) on disconnect or server switch.
+fn flush_sockets_for_src_ips(dead_ips: &[IpAddr]) {
+    for ip in dead_ips {
+        let _ = Command::new("ss")
+            .args(["-K", "src", &fmt_ss_ip(*ip)])
+            .output();
+    }
+}
+
+/// Immediately reset stale established public sockets bound to the physical WAN IP when the VPN
+/// comes up, so apps reconnect over `tun0` instead of hanging 15-30s on dead flows.
+fn flush_stale_wan_sockets(
+    wan_if: &str,
+    exempt_peers: &HashSet<IpAddr>,
+    bypass_pids: &HashSet<u32>,
+) {
+    let wan_ips = read_interface_ips(wan_if);
+    if wan_ips.is_empty() {
+        return;
+    }
+    let Ok(out) = Command::new("ss")
+        .args(["-H", "-tupn", "state", "established"])
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Some((local_ip, local_port)) = parse_host_port(cols[4]) else {
+            continue;
+        };
+        let Some((peer_ip, peer_port)) = parse_host_port(cols[5]) else {
+            continue;
+        };
+        if !should_flush_wan_socket(
+            local_ip,
+            peer_ip,
+            cols.get(6).copied(),
+            &wan_ips,
+            exempt_peers,
+            bypass_pids,
+        ) {
+            continue;
+        }
+        let _ = Command::new("ss")
+            .args([
+                "-K",
+                "src",
+                &fmt_ss_ip(local_ip),
+                "sport",
+                "=",
+                &format!(":{local_port}"),
+                "dst",
+                &fmt_ss_ip(peer_ip),
+                "dport",
+                "=",
+                &format!(":{peer_port}"),
+            ])
+            .output();
+    }
+}
+
 fn reconcile(state: &mut DaemonState, flush_changed_sockets: bool) {
     let (active, wan) = sync_network_rules(!state.rules.is_empty());
     let (count, changed) = sync_processes(&state.rules);
     if flush_changed_sockets && !changed.is_empty() {
         close_stale_sockets_for_pids(&changed);
     }
+
+    let current_tun_ips = read_interface_ips("tun0");
+    let dead_tun_ips: Vec<IpAddr> = state
+        .last_tun_ips
+        .difference(&current_tun_ips)
+        .copied()
+        .collect();
+    if !dead_tun_ips.is_empty() {
+        flush_sockets_for_src_ips(&dead_tun_ips);
+    }
+    if state.last_tun_ips.is_empty() && !current_tun_ips.is_empty() {
+        let mut exempt_peers: HashSet<IpAddr> = HashSet::new();
+        for raw in AIRVPN_BOOTSTRAP_IPS
+            .iter()
+            .copied()
+            .chain(state.allowed_vpn_ips.iter().map(String::as_str))
+            .chain(detect_active_wg_endpoints().iter().map(String::as_str))
+        {
+            if let Ok(ip) = raw.parse::<IpAddr>() {
+                exempt_peers.insert(ip);
+            }
+        }
+        if let Some(ref wan_if) = wan {
+            flush_stale_wan_sockets(wan_if, &exempt_peers, &read_bypass_pids());
+        }
+    }
+    state.last_tun_ips = current_tun_ips;
+
     sync_kill_switch(state.kill_switch, &state.allowed_vpn_ips);
     state.bypassed_pids = count;
     state.routing_active = active;
@@ -792,5 +1021,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             handle_client(stream, st).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_interface_ips_skips_loopback_and_link_local() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo
+1: lo    inet6 ::1/128 scope host
+2: enp34s0    inet 192.168.0.140/24 brd 192.168.0.255 scope global dynamic noprefixroute enp34s0
+2: enp34s0    inet6 2a06:5902:59c0:4b00::1/64 scope global dynamic noprefixroute
+2: enp34s0    inet6 fe80::91b2:d0f2:5a51:c76c/64 scope link noprefixroute
+";
+        let ips = parse_interface_ips(sample);
+        assert!(ips.contains(&"192.168.0.140".parse::<IpAddr>().unwrap()));
+        assert!(ips.contains(&"2a06:5902:59c0:4b00::1".parse::<IpAddr>().unwrap()));
+        assert!(!ips.contains(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!ips.contains(&"::1".parse::<IpAddr>().unwrap()));
+        assert!(!ips.contains(&"fe80::91b2:d0f2:5a51:c76c".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn parses_host_port_variants() {
+        assert_eq!(
+            parse_host_port("192.168.0.140:443"),
+            Some(("192.168.0.140".parse().unwrap(), 443))
+        );
+        assert_eq!(
+            parse_host_port("[2a06:5902:59c0:4b00::1]:8443"),
+            Some(("2a06:5902:59c0:4b00::1".parse().unwrap(), 8443))
+        );
+        assert_eq!(
+            parse_host_port("[fe80::1%enp34s0]:53"),
+            Some(("fe80::1".parse().unwrap(), 53))
+        );
+        assert_eq!(parse_host_port("invalid"), None);
+    }
+
+    #[test]
+    fn classifies_public_vs_non_public_ips() {
+        assert!(is_public_routable_ip("142.250.179.238".parse().unwrap()));
+        assert!(is_public_routable_ip("2a00:1450:4009:81f::200e".parse().unwrap()));
+        assert!(!is_public_routable_ip("192.168.0.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("10.134.47.13".parse().unwrap()));
+        assert!(!is_public_routable_ip("100.100.229.122".parse().unwrap()));
+        assert!(!is_public_routable_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("fd7d:76ee:e68f:a993::1".parse().unwrap()));
+        assert!(!is_public_routable_ip("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn should_flush_wan_socket_spares_system_and_bypassed_flows() {
+        let wan_ips: HashSet<IpAddr> = ["192.168.0.140".parse().unwrap()].into_iter().collect();
+        let exempt: HashSet<IpAddr> = ["85.203.39.162".parse().unwrap()].into_iter().collect();
+        let bypass: HashSet<u32> = [4242].into_iter().collect();
+
+        let local = "192.168.0.140".parse().unwrap();
+        let pub_peer = "142.250.179.238".parse().unwrap();
+
+        assert!(should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"electron\",pid=1234,fd=25))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        // Bypassed app PID
+        assert!(!should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"Discord\",pid=4242,fd=18))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        // Exempt VPN endpoint
+        assert!(!should_flush_wan_socket(
+            local,
+            "85.203.39.162".parse().unwrap(),
+            Some("users:((\"electron\",pid=1234,fd=25))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        // LAN / Tailscale peers
+        assert!(!should_flush_wan_socket(
+            local,
+            "192.168.0.1".parse().unwrap(),
+            Some("users:((\"firefox\",pid=1234,fd=25))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        assert!(!should_flush_wan_socket(
+            local,
+            "100.100.229.122".parse().unwrap(),
+            Some("users:((\"ssh\",pid=1234,fd=25))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        // Protected daemons and kernel sockets
+        assert!(!should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"bluetit\",pid=99,fd=9))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        assert!(!should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"tailscaled\",pid=88,fd=7))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+        ));
+        assert!(!should_flush_wan_socket(local, pub_peer, None, &wan_ips, &exempt, &bypass));
     }
 }
