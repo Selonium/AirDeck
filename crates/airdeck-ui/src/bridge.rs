@@ -18,6 +18,7 @@ pub mod qobject {
         #[qproperty(QString, status_json)]
         #[qproperty(QString, locations_json)]
         #[qproperty(QString, apps_json)]
+        #[qproperty(QString, account_json)]
         #[qproperty(QString, settings_json)]
         #[qproperty(QString, popup_json)]
         type Backend = super::BackendRust;
@@ -50,6 +51,7 @@ pub struct BackendRust {
     status_json: QString,
     locations_json: QString,
     apps_json: QString,
+    account_json: QString,
     settings_json: QString,
     popup_json: QString,
 }
@@ -91,6 +93,7 @@ pub enum Channel {
     Status,
     Locations,
     Apps,
+    Account,
     Settings,
     Popup,
 }
@@ -102,6 +105,7 @@ pub fn push(qt_thread: &cxx_qt::CxxQtThread<qobject::Backend>, channel: Channel,
             Channel::Status => obj.set_status_json(value),
             Channel::Locations => obj.set_locations_json(value),
             Channel::Apps => obj.set_apps_json(value),
+            Channel::Account => obj.set_account_json(value),
             Channel::Settings => obj.set_settings_json(value),
             Channel::Popup => obj.set_popup_json(value),
         }

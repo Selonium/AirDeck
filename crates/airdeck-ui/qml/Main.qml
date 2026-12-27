@@ -11,7 +11,7 @@ import org.airdeck.app
 QQC2.ApplicationWindow {
     id: root
 
-    readonly property int cardWidth: Kirigami.Units.gridUnit * 26
+    readonly property int cardWidth: Kirigami.Units.gridUnit * 27
     readonly property int cardHeight: Kirigami.Units.gridUnit * 31
     readonly property int popupRadius: Kirigami.Units.cornerRadius > 0 ? Kirigami.Units.cornerRadius + 3 : 0
     readonly property bool translucentTheme: Kirigami.Theme.backgroundColor.a < 0.99 || backend.isTranslucentTheme()
@@ -38,6 +38,7 @@ QQC2.ApplicationWindow {
     readonly property var status: parse(backend.statusJson)
     readonly property var locations: parse(backend.locationsJson)
     readonly property var apps: parse(backend.appsJson)
+    readonly property var account: parse(backend.accountJson)
     readonly property var settings: parse(backend.settingsJson)
     readonly property var popup: parse(backend.popupJson)
 
@@ -162,10 +163,10 @@ QQC2.ApplicationWindow {
                     id: tabs
                     Layout.fillWidth: true
                     position: QQC2.TabBar.Header
-                    onCurrentIndexChanged: root.send({ cmd: "tab", value: ["vpn", "locations", "apps", "settings"][currentIndex] })
+                    onCurrentIndexChanged: root.send({ cmd: "tab", value: ["vpn", "locations", "apps", "account", "settings"][currentIndex] })
 
-                    readonly property real totalNatural: tabVpn.naturalWidth + tabLocations.naturalWidth + tabApps.naturalWidth + tabSettings.naturalWidth
-                    readonly property real extraPerTab: Math.max(0, root.cardWidth - totalNatural) / 4
+                    readonly property real totalNatural: tabVpn.naturalWidth + tabLocations.naturalWidth + tabApps.naturalWidth + tabAccount.naturalWidth + tabSettings.naturalWidth
+                    readonly property real extraPerTab: Math.max(0, root.cardWidth - totalNatural) / 5
 
                     NavTab {
                         id: tabVpn
@@ -186,10 +187,16 @@ QQC2.ApplicationWindow {
                         width: Math.round(naturalWidth + tabs.extraPerTab)
                     }
                     NavTab {
+                        id: tabAccount
+                        label: "Account"
+                        iconName: "user-identity"
+                        width: Math.round(naturalWidth + tabs.extraPerTab)
+                    }
+                    NavTab {
                         id: tabSettings
                         label: "Settings"
                         iconName: "configure"
-                        width: Math.max(naturalWidth, root.cardWidth - tabVpn.width - tabLocations.width - tabApps.width)
+                        width: Math.max(naturalWidth, root.cardWidth - tabVpn.width - tabLocations.width - tabApps.width - tabAccount.width)
                     }
                 }
 
@@ -210,6 +217,10 @@ QQC2.ApplicationWindow {
                     }
                     AppsPage {
                         payload: root.apps
+                        onCommand: (obj) => root.send(obj)
+                    }
+                    AccountPage {
+                        payload: root.account
                         onCommand: (obj) => root.send(obj)
                     }
                     SettingsPage {

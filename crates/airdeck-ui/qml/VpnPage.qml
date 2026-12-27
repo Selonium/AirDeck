@@ -108,8 +108,8 @@ ColumnLayout {
         text: page.status.error || ""
         actions: [
             Kirigami.Action {
-                text: "Open Settings"
-                icon.name: "configure"
+                text: "Open Account"
+                icon.name: "user-identity"
                 visible: !!page.status.errorIsAuth
                 onTriggered: page.openTab(3)
             }

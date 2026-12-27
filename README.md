@@ -22,7 +22,8 @@ AirDeck is a Mullvad-style tray client for AirVPN on Linux that blends natively 
 - **Kill Switch** — Optional always-on kill switch (off by default) that blocks internet access whenever the VPN is disconnected, while keeping LAN access and bypassed apps working.
 - **Tray Popover & Quick Connect** — Left-click the tray icon to open AirDeck above your taskbar; right-click for one-click Quick Connect to your last country or quick country switching. Runs in the background as a single instance.
 - **Native Desktop Look** — Automatically follows your KDE Plasma theme, colors, fonts, and icons (including glass/translucent themes), with a clean `Fusion` fallback on other desktop environments.
-- **Flexible Settings** — Switch between WireGuard and OpenVPN, manage your AirVPN login, and optionally toggle a local SOCKS5 proxy (`127.0.0.1:1080`) for routing individual browser tabs.
+- **Account Stats** — Dedicated Account page showing subscription days left, expiration date, device profiles, and live session stats (uptime, data transferred, peak speeds, tunnel cipher, endpoint, DNS), plus optional AirVPN API key support for viewing all active devices across your account.
+- **Flexible Settings** — Switch between WireGuard and OpenVPN, manage split tunnel mode and kill switch, and optionally toggle a local SOCKS5 proxy (`127.0.0.1:1080`) for routing individual browser tabs.
 
 AirDeck also installs a small NetworkManager rule so Plasma stops spamming `tun0` connect/disconnect popups while leaving normal Wi-Fi and Ethernet notifications alone.
 
@@ -87,7 +88,7 @@ Only one AirDeck instance runs per session; launching it again raises the existi
 ```bash
 airdeck                  # Launch and show (or raise the existing instance)
 airdeck --tray           # Start hidden in the system tray (alias: --minimized)
-airdeck --tab locations  # Open directly to vpn | locations | apps | settings
+airdeck --tab locations  # Open directly to vpn | locations | apps | account | settings
 ```
 
 ## Uninstall

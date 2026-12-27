@@ -358,6 +358,14 @@ pub fn read_tun_bytes() -> (u64, u64) {
     (rx, tx)
 }
 
+pub async fn query_user_info() -> Result<String, BluetitError> {
+    run_goldcrest(&["--air-user-info"], Duration::from_secs(15), None).await
+}
+
+pub async fn query_bluetit_stats() -> Result<String, BluetitError> {
+    run_goldcrest(&["--bluetit-stats"], Duration::from_secs(8), None).await
+}
+
 pub async fn query_status() -> VpnState {
     match run_goldcrest(&["--bluetit-status"], Duration::from_secs(8), None).await {
         Ok(out) => parse_status(&out),

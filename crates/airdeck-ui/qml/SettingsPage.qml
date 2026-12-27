@@ -9,18 +9,10 @@ QQC2.ScrollView {
     property var payload: ({})
     signal command(var obj)
 
-    property int lastSavedSeq: -1
     onPayloadChanged: {
         killSwitch.checked = !!payload.killSwitch
         splitModeSwitch.checked = (payload.splitMode === "include")
         tabProxySwitch.checked = !!payload.tabProxyActive
-        const seq = payload.savedSeq || 0
-        if (lastSavedSeq >= 0 && seq !== lastSavedSeq) {
-            savedMessage.visible = true
-            savedTimer.restart()
-            password.text = ""
-        }
-        lastSavedSeq = seq
     }
 
     clip: true
@@ -44,14 +36,6 @@ QQC2.ScrollView {
                 type: Kirigami.MessageType.Error
                 visible: !!page.payload.error
                 text: page.payload.error || ""
-            }
-            Kirigami.InlineMessage {
-                id: savedMessage
-                Layout.fillWidth: true
-                type: Kirigami.MessageType.Positive
-                visible: false
-                text: "Account saved."
-                Timer { id: savedTimer; interval: 2500; onTriggered: savedMessage.visible = false }
             }
 
             ColumnLayout {
@@ -147,46 +131,6 @@ QQC2.ScrollView {
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
-            }
-
-            Kirigami.Separator {
-                Layout.fillWidth: true
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.bottomMargin: Kirigami.Units.smallSpacing
-            }
-
-            QQC2.Label {
-                text: "AirVPN account"
-                font.bold: true
-            }
-
-            GridLayout {
-                Layout.fillWidth: true
-                columns: 2
-                columnSpacing: Kirigami.Units.smallSpacing
-                rowSpacing: Kirigami.Units.smallSpacing
-
-                QQC2.Label { text: "Username:" }
-                QQC2.TextField {
-                    id: username
-                    Layout.fillWidth: true
-                    placeholderText: "Not your email address"
-                    text: page.payload.username || ""
-                }
-
-                QQC2.Label { text: "Password:" }
-                Kirigami.PasswordField {
-                    id: password
-                    Layout.fillWidth: true
-                    placeholderText: page.payload.hasPassword ? "Saved" : ""
-                }
-            }
-
-            QQC2.Button {
-                Layout.alignment: Qt.AlignRight
-                text: "Save account"
-                icon.name: "document-save"
-                onClicked: page.command({ cmd: "save_account", username: username.text, password: password.text })
             }
         }
     }

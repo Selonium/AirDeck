@@ -4,11 +4,15 @@
 use crate::bridge::{self, Channel, qobject};
 use crate::instance;
 use crate::tray::{AirDeckTray, TrayCommand, spawn_tray};
+use airdeck_core::account::{
+    SessionStats, UserAccountInfo, fetch_web_userinfo, format_bytes, load_api_key,
+    merge_account_info, parse_air_user_info, parse_bluetit_stats, save_api_key,
+};
 use airdeck_core::apps::{DesktopApp, discover_apps};
 use airdeck_core::bluetit::{
     ConnectionInfo, Credentials, UserPreferences, VpnProtocol, VpnState, connect_and_wait,
-    disconnect_and_wait, load_credentials, load_preferences, query_status, save_credentials,
-    save_preferences,
+    disconnect_and_wait, load_credentials, load_preferences, query_bluetit_stats, query_status,
+    query_user_info, save_credentials, save_preferences,
 };
 use airdeck_core::servers::{
     AirServer, CountrySummary, SortBy, fetch_servers, load_cached_servers, probe_latencies,
@@ -37,6 +41,8 @@ pub enum Event {
     DisconnectFinished(u64),
     TabProxyPolled(TabProxyStatus),
     TabProxyDone(Result<(), String>),
+    AccountLoaded(Result<UserAccountInfo, String>),
+    StatsPolled(Option<SessionStats>),
     RaiseWindow(Option<i32>),
 }
 
@@ -78,6 +84,12 @@ struct Controller {
     split_mode: SplitMode,
     username: String,
     password: String,
+    api_key: String,
+    account: Option<UserAccountInfo>,
+    account_loading: bool,
+    account_error: Option<String>,
+    last_account_fetch: Option<Instant>,
+    session_stats: Option<SessionStats>,
     settings_error: Option<String>,
     saved_seq: u64,
 
@@ -93,7 +105,7 @@ struct Controller {
     initial_tab: i32,
     tick_count: u64,
 
-    sent: [String; 5],
+    sent: [String; 6],
 }
 
 /// Starts the controller on its own thread and returns the event sender used by the bridge.
@@ -171,6 +183,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
     }
 
     let Credentials { username, password } = load_credentials();
+    let api_key = load_api_key();
     let prefs = load_preferences();
     let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
     let initial_tab = parse_initial_tab_index();
@@ -202,13 +215,19 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         split_mode: SplitMode::Exclude,
         username,
         password,
+        api_key,
+        account: None,
+        account_loading: false,
+        account_error: None,
+        last_account_fetch: None,
+        session_stats: None,
         settings_error: None,
         saved_seq: 0,
         apps: Vec::new(),
         helper: None,
         tab_proxy: None,
         window_visible: false,
-        active_tab: ["vpn", "locations", "apps", "settings"][initial_tab as usize].into(),
+        active_tab: ["vpn", "locations", "apps", "account", "settings"][initial_tab as usize].into(),
         popup_seq: 0,
         popup_anchor: None,
         popup_force_show: false,
@@ -221,6 +240,9 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
     c.spawn_server_fetch();
     c.spawn_apps_scan();
     c.spawn_tab_proxy_poll();
+    if !c.username.trim().is_empty() || !c.api_key.trim().is_empty() {
+        c.spawn_account_fetch(false);
+    }
     if !start_hidden {
         c.popup_seq += 1;
     }
@@ -282,6 +304,84 @@ impl Controller {
         });
     }
 
+    fn spawn_account_fetch(&mut self, force: bool) {
+        if !force {
+            if let Some(last) = self.last_account_fetch {
+                if last.elapsed() < Duration::from_secs(30) {
+                    return;
+                }
+            }
+        }
+        let has_creds = !self.username.trim().is_empty() && !self.password.trim().is_empty();
+        let api_key = self.api_key.trim().to_string();
+        if !has_creds && api_key.is_empty() {
+            self.account = None;
+            self.account_loading = false;
+            self.account_error = None;
+            return;
+        }
+        self.account_loading = true;
+        self.last_account_fetch = Some(Instant::now());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (gc_res, web_res) = tokio::join!(
+                async {
+                    if has_creds {
+                        Some(query_user_info().await)
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if !api_key.is_empty() {
+                        Some(fetch_web_userinfo(&api_key).await)
+                    } else {
+                        None
+                    }
+                }
+            );
+
+            let mut gc_err: Option<String> = None;
+            let goldcrest = match gc_res {
+                Some(Ok(out)) => parse_air_user_info(&out),
+                Some(Err(e)) => {
+                    gc_err = Some(e.to_string());
+                    None
+                }
+                None => None,
+            };
+
+            let mut api_err: Option<String> = None;
+            let web = match web_res {
+                Some(Ok(info)) => Some(info),
+                Some(Err(e)) => {
+                    api_err = Some(e);
+                    None
+                }
+                None => None,
+            };
+
+            let ev = match merge_account_info(goldcrest, web, api_err.clone()) {
+                Some(info) => Event::AccountLoaded(Ok(info)),
+                None => Event::AccountLoaded(Err(gc_err
+                    .or(api_err)
+                    .unwrap_or_else(|| "Unable to load AirVPN account info.".into()))),
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    fn spawn_stats_poll(&self) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let stats = query_bluetit_stats()
+                .await
+                .ok()
+                .and_then(|out| parse_bluetit_stats(&out));
+            let _ = tx.send(Event::StatsPolled(stats));
+        });
+    }
+
     // ---------------------------------------------------------------- event handling
 
     fn handle(&mut self, ev: Event) {
@@ -297,6 +397,13 @@ impl Controller {
                 if self.window_visible && self.active_tab == "apps" && self.tick_count % 5 == 0 {
                     self.spawn_apps_scan();
                 }
+                if self.window_visible
+                    && self.active_tab == "account"
+                    && matches!(self.phase, Phase::Connected(_))
+                    && self.tick_count % 2 == 0
+                {
+                    self.spawn_stats_poll();
+                }
             }
 
             Event::StatusPolled(polled) => {
@@ -311,6 +418,7 @@ impl Controller {
                     }
                     VpnState::Disconnected => {
                         self.reset_rates();
+                        self.session_stats = None;
                         let keep = match &self.phase {
                             Phase::Disconnected { error } => error.clone(),
                             _ => None,
@@ -390,6 +498,7 @@ impl Controller {
                         self.update_rates(&info);
                         self.remember_country_of(&info.server_name);
                         self.phase = Phase::Connected(info);
+                        self.spawn_stats_poll();
                         tokio::spawn(async {
                             let _ = send_request(&HelperRequest::RefreshNow).await;
                         });
@@ -406,6 +515,7 @@ impl Controller {
                     return;
                 }
                 self.reset_rates();
+                self.session_stats = None;
                 self.phase = Phase::Disconnected { error: None };
                 self.sync_tray();
                 tokio::spawn(async {
@@ -418,6 +528,18 @@ impl Controller {
             Event::TabProxyDone(res) => {
                 self.settings_error = res.err();
                 self.spawn_tab_proxy_poll();
+            }
+            Event::AccountLoaded(Ok(info)) => {
+                self.account_loading = false;
+                self.account_error = None;
+                self.account = Some(info);
+            }
+            Event::AccountLoaded(Err(e)) => {
+                self.account_loading = false;
+                self.account_error = Some(e);
+            }
+            Event::StatsPolled(stats) => {
+                self.session_stats = stats;
             }
         }
     }
@@ -507,24 +629,48 @@ impl Controller {
                     let _ = tx.send(Event::TabProxyDone(toggle_tab_proxy(enable).await));
                 });
             }
+            "refresh_account" => {
+                self.spawn_account_fetch(true);
+                self.spawn_stats_poll();
+            }
             "save_account" => {
                 let user = s("username");
                 let pass = s("password");
+                let key = s("apiKey");
                 if !user.trim().is_empty() {
                     self.username = user.trim().to_string();
                 }
                 if !pass.is_empty() {
                     self.password = pass;
                 }
+                if !key.trim().is_empty() {
+                    if let Err(e) = save_api_key(&key) {
+                        self.account_error = Some(e.to_string());
+                        return;
+                    }
+                    self.api_key = key.trim().to_string();
+                }
                 match save_credentials(&self.username, &self.password, self.protocol) {
                     Ok(()) => {
                         self.settings_error = None;
+                        self.account_error = None;
                         self.saved_seq += 1;
                         if let Phase::Disconnected { error: Some(_) } = self.phase {
                             self.phase = Phase::Disconnected { error: None };
                         }
+                        self.spawn_account_fetch(true);
                     }
-                    Err(e) => self.settings_error = Some(e.to_string()),
+                    Err(e) => self.account_error = Some(e.to_string()),
+                }
+            }
+            "clear_api_key" => {
+                if let Err(e) = save_api_key("") {
+                    self.account_error = Some(e.to_string());
+                } else {
+                    self.api_key.clear();
+                    self.account_error = None;
+                    self.saved_seq += 1;
+                    self.spawn_account_fetch(true);
                 }
             }
             "window_visible" => {
@@ -532,8 +678,13 @@ impl Controller {
                 self.sync_tray();
                 if self.window_visible {
                     self.spawn_status_poll();
-                    if self.active_tab == "apps" {
-                        self.spawn_apps_scan();
+                    match self.active_tab.as_str() {
+                        "apps" => self.spawn_apps_scan(),
+                        "account" => {
+                            self.spawn_account_fetch(false);
+                            self.spawn_stats_poll();
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -542,6 +693,10 @@ impl Controller {
                 self.settings_error = None;
                 match self.active_tab.as_str() {
                     "apps" => self.spawn_apps_scan(),
+                    "account" => {
+                        self.spawn_account_fetch(false);
+                        self.spawn_stats_poll();
+                    }
                     "settings" => self.spawn_tab_proxy_poll(),
                     _ => {}
                 }
@@ -916,6 +1071,77 @@ impl Controller {
         })
     }
 
+    fn account_json(&self) -> Value {
+        let acc = self.account.as_ref();
+        let sessions: Vec<Value> = acc
+            .map(|a| {
+                a.sessions
+                    .iter()
+                    .map(|s| {
+                        let transferred = if s.bytes_in > 0 || s.bytes_out > 0 {
+                            format!("↓ {}  ↑ {}", format_bytes(s.bytes_in), format_bytes(s.bytes_out))
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "deviceName": s.device_name,
+                            "serverName": s.server_name,
+                            "serverLocation": s.server_location,
+                            "vpnIp": s.vpn_ip,
+                            "exitIp": s.exit_ip,
+                            "connectedSince": s.connected_since,
+                            "transferred": transferred,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let live_stats = if matches!(self.phase, Phase::Connected(_)) {
+            self.session_stats.as_ref().map(|ls| {
+                json!({
+                    "server": ls.server,
+                    "keyName": ls.key_name,
+                    "vpnType": ls.vpn_type,
+                    "cipher": ls.cipher,
+                    "serverIp": ls.server_ip,
+                    "port": ls.port,
+                    "protocol": ls.protocol,
+                    "pushedDns": ls.pushed_dns,
+                    "uptime": ls.uptime,
+                    "startedAt": ls.started_at,
+                    "transferredIn": ls.transferred_in,
+                    "transferredOut": ls.transferred_out,
+                    "currentRateIn": ls.current_rate_in,
+                    "currentRateOut": ls.current_rate_out,
+                    "maxRateIn": ls.max_rate_in,
+                    "maxRateOut": ls.max_rate_out,
+                })
+            })
+        } else {
+            None
+        };
+
+        json!({
+            "username": self.username,
+            "hasPassword": !self.password.is_empty(),
+            "hasApiKey": !self.api_key.trim().is_empty(),
+            "loading": self.account_loading,
+            "error": self.account_error.clone().unwrap_or_default(),
+            "apiError": acc.and_then(|a| a.api_error.clone()).unwrap_or_default(),
+            "savedSeq": self.saved_seq,
+            "daysLeft": acc.and_then(|a| a.days_left),
+            "expirationDate": acc.map(|a| a.expiration_date.clone()).unwrap_or_default(),
+            "premium": acc.and_then(|a| a.premium),
+            "registerDate": acc.and_then(|a| a.register_date.clone()).unwrap_or_default(),
+            "credits": acc.and_then(|a| a.credits.clone()).unwrap_or_default(),
+            "deviceKeys": acc.map(|a| a.device_keys.clone()).unwrap_or_default(),
+            "maxDevices": acc.map(|a| a.max_devices).unwrap_or(5),
+            "sessions": sessions,
+            "liveStats": live_stats,
+        })
+    }
+
     fn settings_json(&self) -> Value {
         json!({
             "killSwitch": self.kill_switch,
@@ -947,6 +1173,7 @@ impl Controller {
             (Channel::Status, self.status_json()),
             (Channel::Locations, self.locations_json()),
             (Channel::Apps, self.apps_json()),
+            (Channel::Account, self.account_json()),
             (Channel::Settings, self.settings_json()),
             (Channel::Popup, self.popup_json()),
         ];
@@ -964,7 +1191,8 @@ fn tab_name_to_index(val: &str) -> i32 {
     match val {
         "locations" => 1,
         "apps" | "split" => 2,
-        "settings" | "browser" => 3,
+        "account" => 3,
+        "settings" | "browser" => 4,
         _ => 0,
     }
 }

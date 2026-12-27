@@ -7,6 +7,7 @@ fn main() {
             "qml/VpnPage.qml",
             "qml/LocationsPage.qml",
             "qml/AppsPage.qml",
+            "qml/AccountPage.qml",
             "qml/SettingsPage.qml",
         ]),
     )
