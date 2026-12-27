@@ -10,12 +10,73 @@ ColumnLayout {
     property var payload: ({})
     signal command(var obj)
 
-    readonly property var rows: {
+    ListModel { id: appsModel }
+
+    function syncModel(resetScroll) {
         const src = payload.apps || []
         const q = search.text.trim().toLowerCase()
-        if (!q) return src
-        return src.filter(a => a.name.toLowerCase().includes(q) || (a.comment || "").toLowerCase().includes(q))
+        const next = []
+        for (let i = 0; i < src.length; ++i) {
+            const a = src[i]
+            const name = a.name || ""
+            const comment = a.comment || ""
+            if (q && !name.toLowerCase().includes(q) && !comment.toLowerCase().includes(q)) {
+                continue
+            }
+            next.push({
+                appId: a.id || "",
+                name: name,
+                comment: comment,
+                iconName: a.icon || "application-x-executable",
+                bypassed: !!a.bypassed,
+                section: a.section || ""
+            })
+        }
+
+        const savedY = list.contentY
+        let sameOrder = appsModel.count === next.length
+        if (sameOrder) {
+            for (let i = 0; i < next.length; ++i) {
+                const cur = appsModel.get(i)
+                if (cur.appId !== next[i].appId || cur.section !== next[i].section) {
+                    sameOrder = false
+                    break
+                }
+            }
+        }
+
+        if (sameOrder) {
+            for (let i = 0; i < next.length; ++i) {
+                const cur = appsModel.get(i)
+                const n = next[i]
+                if (cur.name !== n.name) appsModel.setProperty(i, "name", n.name)
+                if (cur.comment !== n.comment) appsModel.setProperty(i, "comment", n.comment)
+                if (cur.iconName !== n.iconName) appsModel.setProperty(i, "iconName", n.iconName)
+                if (cur.bypassed !== n.bypassed) appsModel.setProperty(i, "bypassed", n.bypassed)
+            }
+            if (resetScroll) {
+                list.contentY = 0
+            }
+            return
+        }
+
+        appsModel.clear()
+        for (let i = 0; i < next.length; ++i) {
+            appsModel.append(next[i])
+        }
+
+        if (resetScroll) {
+            list.contentY = 0
+        } else {
+            Qt.callLater(() => {
+                const maxY = Math.max(0, list.contentHeight - list.height)
+                list.contentY = Math.min(savedY, maxY)
+            })
+        }
     }
+
+    onPayloadChanged: syncModel(false)
+    Component.onCompleted: syncModel(true)
 
     spacing: Kirigami.Units.smallSpacing
 
@@ -42,6 +103,7 @@ ColumnLayout {
         id: search
         Layout.fillWidth: true
         placeholderText: "Search apps"
+        onTextChanged: page.syncModel(true)
     }
 
     QQC2.ScrollView {
@@ -53,7 +115,7 @@ ColumnLayout {
         ListView {
             id: list
             clip: true
-            model: page.rows
+            model: appsModel
             reuseItems: true
 
             section.property: "section"
@@ -64,14 +126,18 @@ ColumnLayout {
             }
 
             delegate: KD.SwitchSubtitleDelegate {
-                required property var modelData
+                required property string appId
+                required property string name
+                required property string comment
+                required property string iconName
+                required property bool bypassed
                 width: appsScroll.availableWidth
-                text: modelData.name
-                subtitle: modelData.comment
-                icon.name: modelData.icon.startsWith("/") ? "" : modelData.icon
-                icon.source: modelData.icon.startsWith("/") ? "file://" + modelData.icon : ""
-                checked: modelData.bypassed
-                onToggled: page.command({ cmd: "toggle_app", id: modelData.id, value: checked })
+                text: name
+                subtitle: comment
+                icon.name: iconName.startsWith("/") ? "" : iconName
+                icon.source: iconName.startsWith("/") ? "file://" + iconName : ""
+                checked: bypassed
+                onToggled: page.command({ cmd: "toggle_app", id: appId, value: checked })
             }
 
             Kirigami.PlaceholderMessage {

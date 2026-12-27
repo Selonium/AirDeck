@@ -90,6 +90,7 @@ struct Controller {
     popup_anchor: Option<(i32, i32)>,
     popup_force_show: bool,
     initial_tab: i32,
+    tick_count: u64,
 
     sent: [String; 5],
 }
@@ -210,6 +211,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         popup_anchor: None,
         popup_force_show: false,
         initial_tab,
+        tick_count: 0,
         sent: Default::default(),
     };
 
@@ -286,10 +288,11 @@ impl Controller {
             Event::Tray(cmd) => self.handle_tray(cmd),
 
             Event::Tick => {
+                self.tick_count = self.tick_count.wrapping_add(1);
                 if !matches!(self.phase, Phase::Connecting { .. } | Phase::Disconnecting) {
                     self.spawn_status_poll();
                 }
-                if self.window_visible && self.active_tab == "apps" {
+                if self.window_visible && self.active_tab == "apps" && self.tick_count % 5 == 0 {
                     self.spawn_apps_scan();
                 }
             }
