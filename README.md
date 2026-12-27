@@ -32,13 +32,13 @@ Because the interface is built from stock Qt Quick Controls and Kirigami compone
 ### Build & Runtime Packages
 - **Arch / CachyOS:**
   ```bash
-  sudo pacman -S rust qt6-base qt6-declarative qt6-shadertools qt6-svg kirigami qqc2-desktop-style cmake gcc
+  sudo pacman -S rust qt6-base qt6-declarative qt6-shadertools qt6-svg kirigami qqc2-desktop-style cmake lld gcc
   ```
 - **Debian 13+ / Ubuntu:**
   ```bash
   sudo apt install cargo qt6-base-dev qt6-declarative-dev \
     qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
-    qml6-module-qtquick-effects libxcb1-dev cmake g++
+    qml6-module-qtquick-effects libxcb1-dev cmake lld g++
   ```
   *(Pass `QMAKE=/usr/bin/qmake6` when building on Debian/Ubuntu.)*
 
@@ -55,6 +55,16 @@ cd airdeck-v0.1.0-linux-x86_64
 *(Replace `x86_64` with your architecture, and make sure the runtime Qt 6 / Kirigami packages listed above are installed.)*
 
 ## Build & Install
+
+### Arch / CachyOS (`PKGBUILD`)
+
+```bash
+git clone https://github.com/Selonium/AirDeck.git
+cd AirDeck/packaging/arch
+makepkg -si
+```
+
+### From Source
 
 ```bash
 QMAKE=/usr/bin/qmake6 cargo test

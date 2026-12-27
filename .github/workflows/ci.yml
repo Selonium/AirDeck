@@ -51,7 +51,7 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
               apt-get install -y --no-install-recommends \
-                build-essential cmake pkg-config curl ca-certificates \
+                build-essential cmake lld pkg-config curl ca-certificates \
                 qt6-base-dev qt6-declarative-dev libxcb1-dev libdbus-1-dev libgl-dev
 
               export RUSTUP_HOME=/tmp/rustup
