@@ -21,12 +21,21 @@ QQC2.ScrollView {
         lastSavedSeq = seq
     }
 
-    contentWidth: availableWidth
+    clip: true
     QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+    QQC2.ScrollBar.vertical.policy: QQC2.ScrollBar.AsNeeded
 
-    ColumnLayout {
-        width: page.availableWidth
-        spacing: Kirigami.Units.largeSpacing
+    Flickable {
+        id: flick
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: contentCol.implicitHeight + Kirigami.Units.smallSpacing
+
+        ColumnLayout {
+            id: contentCol
+            width: flick.width
+            spacing: Kirigami.Units.largeSpacing
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
@@ -103,6 +112,7 @@ QQC2.ScrollView {
                     icon.name: "edit-copy"
                     display: QQC2.AbstractButton.IconOnly
                     text: "Copy address"
+                    TextEdit { id: clip; visible: false }
                     onClicked: {
                         clip.text = page.payload.proxyAddr || "127.0.0.1:1080"
                         clip.selectAll()
@@ -135,7 +145,6 @@ QQC2.ScrollView {
                 onClicked: page.command({ cmd: "save_account", username: username.text, password: password.text })
             }
         }
+        }
     }
-
-    TextEdit { id: clip; visible: false }
 }
