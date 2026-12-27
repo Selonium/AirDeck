@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+crates/airdeck-ui/.qmlls.ini
+.agents/
+*.log
+*.swp
+.DS_Store

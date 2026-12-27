@@ -1,0 +1,13 @@
+[Unit]
+Description=AirDeck Seamless Split-Tunnel Helper (cgroup v2 + policy routing)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/airdeck-helper
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

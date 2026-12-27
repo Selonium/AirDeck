@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=AirDeck
+GenericName=AirVPN Client
+Comment=Native Rust AirVPN client with smart server selection and seamless app split tunneling
+Exec=/usr/local/bin/airdeck
+Icon=network-vpn
+Terminal=false
+Type=Application
+Categories=Network;Security;
+Keywords=AirVPN;VPN;WireGuard;OpenVPN;SplitTunnel;
+StartupWMClass=airdeck
