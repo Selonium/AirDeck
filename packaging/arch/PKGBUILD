@@ -29,7 +29,7 @@ optdepends=(
 options=('!lto')
 install=airdeck.install
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Selonium/AirDeck/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('d8cdd2fb320eb85d524dbe9c371fcd0908173b87500910c08d7dfcc590a0e7d0')
+sha256sums=('3cf9d2abcce121bc8f0e011b29dd5f8b5c15107499a6dded9528505bc8b172d2')
 
 prepare() {
     cd "AirDeck-${pkgver}"

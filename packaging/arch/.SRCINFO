@@ -30,6 +30,6 @@ pkgbase = airdeck
 	optdepends = wireproxy: optional per-tab browser SOCKS5 proxy
 	options = !lto
 	source = airdeck-0.1.0.tar.gz::https://github.com/Selonium/AirDeck/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = d8cdd2fb320eb85d524dbe9c371fcd0908173b87500910c08d7dfcc590a0e7d0
+	sha256sums = 3cf9d2abcce121bc8f0e011b29dd5f8b5c15107499a6dded9528505bc8b172d2
 
 pkgname = airdeck
