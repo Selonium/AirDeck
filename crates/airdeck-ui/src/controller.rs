@@ -14,6 +14,7 @@ use airdeck_core::bluetit::{
     disconnect_and_wait, load_credentials, load_preferences, query_bluetit_stats, query_status,
     query_user_info, save_credentials, save_preferences,
 };
+use airdeck_core::diagnostics::{HealthSummary, check_health, collect_diagnostic_report};
 use airdeck_core::servers::{
     AirServer, CountrySummary, SortBy, fetch_servers, load_cached_servers, probe_latencies,
     save_cached_servers, select_best_server, sort_servers, summarize_countries,
@@ -43,6 +44,8 @@ pub enum Event {
     TabProxyDone(Result<(), String>),
     AccountLoaded(Result<UserAccountInfo, String>),
     StatsPolled(Option<SessionStats>),
+    HealthChecked(HealthSummary),
+    DiagnosticsReady(String),
     RaiseWindow(Option<i32>),
 }
 
@@ -90,6 +93,10 @@ struct Controller {
     account_error: Option<String>,
     last_account_fetch: Option<Instant>,
     session_stats: Option<SessionStats>,
+    health: Option<HealthSummary>,
+    diagnostics_loading: bool,
+    diagnostics_report: String,
+    diagnostics_seq: u64,
     settings_error: Option<String>,
     saved_seq: u64,
 
@@ -221,6 +228,10 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         account_error: None,
         last_account_fetch: None,
         session_stats: None,
+        health: None,
+        diagnostics_loading: false,
+        diagnostics_report: String::new(),
+        diagnostics_seq: 0,
         settings_error: None,
         saved_seq: 0,
         apps: Vec::new(),
@@ -240,6 +251,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
     c.spawn_server_fetch();
     c.spawn_apps_scan();
     c.spawn_tab_proxy_poll();
+    c.spawn_health_check();
     if !c.username.trim().is_empty() || !c.api_key.trim().is_empty() {
         c.spawn_account_fetch(false);
     }
@@ -382,6 +394,19 @@ impl Controller {
         });
     }
 
+    fn spawn_health_check(&self) {
+        let helper = self.helper.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let summary = tokio::task::spawn_blocking(move || check_health(helper.as_ref()))
+                .await
+                .ok();
+            if let Some(s) = summary {
+                let _ = tx.send(Event::HealthChecked(s));
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- event handling
 
     fn handle(&mut self, ev: Event) {
@@ -467,12 +492,14 @@ impl Controller {
                     self.split_mode = h.split_mode;
                     self.helper = Some(h);
                 }
+                self.spawn_health_check();
             }
             Event::SplitUpdated(Ok(h)) => {
                 self.kill_switch = h.kill_switch;
                 self.split_mode = h.split_mode;
                 self.helper = Some(h);
                 self.settings_error = None;
+                self.spawn_health_check();
             }
             Event::SplitUpdated(Err(e)) => {
                 self.settings_error = Some(format!("Split tunneling service error: {e}"));
@@ -480,6 +507,7 @@ impl Controller {
                     self.kill_switch = h.kill_switch;
                     self.split_mode = h.split_mode;
                 }
+                self.spawn_health_check();
             }
             Event::RaiseWindow(tab_idx) => {
                 if let Some(idx) = tab_idx {
@@ -540,6 +568,14 @@ impl Controller {
             }
             Event::StatsPolled(stats) => {
                 self.session_stats = stats;
+            }
+            Event::HealthChecked(summary) => {
+                self.health = Some(summary);
+            }
+            Event::DiagnosticsReady(report) => {
+                self.diagnostics_loading = false;
+                self.diagnostics_report = report;
+                self.diagnostics_seq += 1;
             }
         }
     }
@@ -673,6 +709,38 @@ impl Controller {
                     self.spawn_account_fetch(true);
                 }
             }
+            "copy_diagnostics" => {
+                self.diagnostics_loading = true;
+                let helper = self.helper.clone();
+                let tab_proxy_active = self.tab_proxy.as_ref().map(|t| t.active).unwrap_or(false);
+                let vpn_summary = match &self.phase {
+                    Phase::Connected(info) => format!("Connected ({})", info.protocol),
+                    Phase::Connecting { .. } => "Connecting".into(),
+                    Phase::Disconnecting => "Disconnecting".into(),
+                    Phase::Disconnected { error: Some(_) } => "Disconnected (error)".into(),
+                    Phase::Disconnected { error: None } => "Disconnected".into(),
+                };
+                let username = self.username.clone();
+                let password = self.password.clone();
+                let api_key = self.api_key.clone();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let report = tokio::task::spawn_blocking(move || {
+                        collect_diagnostic_report(
+                            env!("CARGO_PKG_VERSION"),
+                            helper.as_ref(),
+                            tab_proxy_active,
+                            &vpn_summary,
+                            &username,
+                            &password,
+                            &api_key,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| format!("Failed to collect diagnostics: {e}"));
+                    let _ = tx.send(Event::DiagnosticsReady(report));
+                });
+            }
             "window_visible" => {
                 self.window_visible = b("value");
                 self.sync_tray();
@@ -684,6 +752,7 @@ impl Controller {
                             self.spawn_account_fetch(false);
                             self.spawn_stats_poll();
                         }
+                        "settings" => self.spawn_health_check(),
                         _ => {}
                     }
                 }
@@ -697,7 +766,10 @@ impl Controller {
                         self.spawn_account_fetch(false);
                         self.spawn_stats_poll();
                     }
-                    "settings" => self.spawn_tab_proxy_poll(),
+                    "settings" => {
+                        self.spawn_tab_proxy_poll();
+                        self.spawn_health_check();
+                    }
                     _ => {}
                 }
             }
@@ -1143,6 +1215,13 @@ impl Controller {
     }
 
     fn settings_json(&self) -> Value {
+        let health = self.health.as_ref().map(|h| {
+            json!({
+                "bluetit": { "level": h.bluetit.level, "detail": h.bluetit.detail },
+                "helper": { "level": h.helper.level, "detail": h.helper.detail },
+                "dbusGroup": { "level": h.dbus_group.level, "detail": h.dbus_group.detail },
+            })
+        });
         json!({
             "killSwitch": self.kill_switch,
             "splitMode": if self.split_mode == SplitMode::Include { "include" } else { "exclude" },
@@ -1152,6 +1231,10 @@ impl Controller {
             "tabProxyActive": self.tab_proxy.as_ref().map(|t| t.active).unwrap_or(false),
             "tabProxyConfig": tab_proxy_config_path().display().to_string(),
             "proxyAddr": TAB_PROXY_ADDR,
+            "health": health,
+            "diagnosticsLoading": self.diagnostics_loading,
+            "diagnosticsSeq": self.diagnostics_seq,
+            "diagnosticsReport": self.diagnostics_report,
             "error": self.settings_error.clone().unwrap_or_default(),
             "savedSeq": self.saved_seq,
         })

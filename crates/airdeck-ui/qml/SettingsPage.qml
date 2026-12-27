@@ -9,10 +9,28 @@ QQC2.ScrollView {
     property var payload: ({})
     signal command(var obj)
 
+    property int lastDiagnosticsSeq: -1
+
+    function healthColor(level) {
+        if (level === "ok") return Kirigami.Theme.positiveTextColor
+        if (level === "warn") return Kirigami.Theme.neutralTextColor
+        return Kirigami.Theme.negativeTextColor
+    }
+
     onPayloadChanged: {
         killSwitch.checked = !!payload.killSwitch
         splitModeSwitch.checked = (payload.splitMode === "include")
         tabProxySwitch.checked = !!payload.tabProxyActive
+
+        const seq = payload.diagnosticsSeq || 0
+        if (lastDiagnosticsSeq >= 0 && seq !== lastDiagnosticsSeq && payload.diagnosticsReport) {
+            diagClip.text = payload.diagnosticsReport
+            diagClip.selectAll()
+            diagClip.copy()
+            diagCopiedMessage.visible = true
+            diagCopiedTimer.restart()
+        }
+        lastDiagnosticsSeq = seq
     }
 
     clip: true
@@ -131,6 +149,69 @@ QQC2.ScrollView {
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
                 }
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.bottomMargin: Kirigami.Units.smallSpacing
+            }
+
+            QQC2.Label {
+                text: "Diagnostics"
+                font.bold: true
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: Kirigami.Units.largeSpacing
+                rowSpacing: 3
+
+                QQC2.Label { text: "Bluetit:"; opacity: 0.75 }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: page.payload.health?.bluetit?.detail || "Checking…"
+                    color: page.payload.health?.bluetit ? page.healthColor(page.payload.health.bluetit.level) : Kirigami.Theme.textColor
+                }
+
+                QQC2.Label { text: "Split helper:"; opacity: 0.75 }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: page.payload.health?.helper?.detail || "Checking…"
+                    color: page.payload.health?.helper ? page.healthColor(page.payload.health.helper.level) : Kirigami.Theme.textColor
+                }
+
+                QQC2.Label { text: "D-Bus / airvpn:"; opacity: 0.75 }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: page.payload.health?.dbusGroup?.detail || "Checking…"
+                    color: page.payload.health?.dbusGroup ? page.healthColor(page.payload.health.dbusGroup.level) : Kirigami.Theme.textColor
+                }
+            }
+
+            Kirigami.InlineMessage {
+                id: diagCopiedMessage
+                Layout.fillWidth: true
+                type: Kirigami.MessageType.Positive
+                visible: false
+                text: "Diagnostic report copied (credentials & IPs redacted)."
+                Timer { id: diagCopiedTimer; interval: 3000; onTriggered: diagCopiedMessage.visible = false }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                QQC2.Button {
+                    icon.name: "edit-copy"
+                    enabled: !page.payload.diagnosticsLoading
+                    text: page.payload.diagnosticsLoading ? "Collecting…" : "Copy diagnostic report"
+                    TextEdit { id: diagClip; visible: false }
+                    onClicked: page.command({ cmd: "copy_diagnostics" })
+                }
+                Item { Layout.fillWidth: true }
             }
         }
     }
