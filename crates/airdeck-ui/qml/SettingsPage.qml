@@ -47,9 +47,17 @@ QQC2.ScrollView {
 
             QQC2.Switch {
                 Kirigami.FormData.label: "Kill switch:"
-                text: "Block all internet unless VPN is connected"
+                text: page.payload.splitMode === "include"
+                    ? "Block selected apps unless VPN is connected"
+                    : "Block all internet unless VPN is connected"
                 checked: !!page.payload.killSwitch
                 onToggled: page.command({ cmd: "kill_switch", value: checked })
+            }
+            QQC2.Switch {
+                Kirigami.FormData.label: "Split tunnel:"
+                text: "Only selected apps use the VPN"
+                checked: page.payload.splitMode === "include"
+                onToggled: page.command({ cmd: "split_mode", value: checked ? "include" : "exclude" })
             }
             QQC2.ComboBox {
                 Kirigami.FormData.label: "Protocol:"

@@ -14,7 +14,7 @@ use airdeck_core::servers::{
     AirServer, CountrySummary, SortBy, fetch_servers, load_cached_servers, probe_latencies,
     save_cached_servers, select_best_server, sort_servers, summarize_countries,
 };
-use airdeck_core::split_ipc::{HelperRequest, HelperStatus, send_request};
+use airdeck_core::split_ipc::{HelperRequest, HelperStatus, SplitMode, send_request};
 use airdeck_core::tab_proxy::{
     TAB_PROXY_ADDR, TabProxyStatus, query_tab_proxy_status, tab_proxy_config_path, toggle_tab_proxy,
 };
@@ -75,6 +75,7 @@ struct Controller {
 
     protocol: VpnProtocol,
     kill_switch: bool,
+    split_mode: SplitMode,
     username: String,
     password: String,
     settings_error: Option<String>,
@@ -198,6 +199,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         sort_by: SortBy::Ping,
         protocol: VpnProtocol::WireGuard,
         kill_switch: false,
+        split_mode: SplitMode::Exclude,
         username,
         password,
         settings_error: None,
@@ -354,11 +356,13 @@ impl Controller {
                 self.apps = apps;
                 if let Ok(h) = helper {
                     self.kill_switch = h.kill_switch;
+                    self.split_mode = h.split_mode;
                     self.helper = Some(h);
                 }
             }
             Event::SplitUpdated(Ok(h)) => {
                 self.kill_switch = h.kill_switch;
+                self.split_mode = h.split_mode;
                 self.helper = Some(h);
                 self.settings_error = None;
             }
@@ -366,6 +370,7 @@ impl Controller {
                 self.settings_error = Some(format!("Split tunneling service error: {e}"));
                 if let Some(h) = &self.helper {
                     self.kill_switch = h.kill_switch;
+                    self.split_mode = h.split_mode;
                 }
             }
             Event::RaiseWindow(tab_idx) => {
@@ -469,6 +474,20 @@ impl Controller {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let res = send_request(&HelperRequest::SetKillSwitch { enabled })
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Event::SplitUpdated(res));
+                });
+            }
+            "split_mode" => {
+                let mode = if s("value") == "include" {
+                    SplitMode::Include
+                } else {
+                    SplitMode::Exclude
+                };
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let res = send_request(&HelperRequest::SetSplitMode { mode })
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx.send(Event::SplitUpdated(res));
@@ -747,6 +766,7 @@ impl Controller {
             "locTitle": loc_title,
             "locDetail": loc_detail,
             "bypassCount": bypass_count,
+            "splitMode": if self.split_mode == SplitMode::Include { "include" } else { "exclude" },
         });
 
         let mut obj = match &self.phase {
@@ -881,16 +901,25 @@ impl Controller {
                     "comment": comment,
                     "icon": if a.icon.is_empty() { "application-x-executable" } else { a.icon.as_str() },
                     "bypassed": is_bypassed,
-                    "section": match group { 0 => "Bypassing VPN", 1 => "Open now", _ => "Installed apps" },
+                    "section": match group {
+                        0 => if self.split_mode == SplitMode::Include { "Using VPN" } else { "Bypassing VPN" },
+                        1 => "Open now",
+                        _ => "Installed apps",
+                    },
                 })
             })
             .collect();
-        json!({ "helperOk": self.helper.is_some(), "apps": apps })
+        json!({
+            "helperOk": self.helper.is_some(),
+            "splitMode": if self.split_mode == SplitMode::Include { "include" } else { "exclude" },
+            "apps": apps,
+        })
     }
 
     fn settings_json(&self) -> Value {
         json!({
             "killSwitch": self.kill_switch,
+            "splitMode": if self.split_mode == SplitMode::Include { "include" } else { "exclude" },
             "protocol": if self.protocol == VpnProtocol::OpenVpn { "openvpn" } else { "wireguard" },
             "username": self.username,
             "hasPassword": !self.password.is_empty(),

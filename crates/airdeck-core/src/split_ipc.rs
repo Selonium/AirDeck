@@ -15,6 +15,14 @@ pub enum SplitIpcError {
     Json(#[from] serde_json::Error),
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMode {
+    #[default]
+    Exclude,
+    Include,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BypassRule {
     pub app_id: String,
@@ -35,6 +43,9 @@ pub enum HelperRequest {
     SetKillSwitch {
         enabled: bool,
     },
+    SetSplitMode {
+        mode: SplitMode,
+    },
     SetVpnEndpoints {
         ips: Vec<String>,
     },
@@ -48,6 +59,8 @@ pub struct HelperStatus {
     pub bypassed_pids: usize,
     #[serde(default)]
     pub kill_switch: bool,
+    #[serde(default)]
+    pub split_mode: SplitMode,
     pub rules: Vec<BypassRule>,
 }
 

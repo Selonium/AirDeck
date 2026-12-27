@@ -82,11 +82,13 @@ ColumnLayout {
 
     Kirigami.Heading {
         level: 3
-        text: "Apps Bypassing VPN"
+        text: page.payload.splitMode === "include" ? "Apps Using VPN" : "Apps Bypassing VPN"
         Layout.fillWidth: true
     }
     QQC2.Label {
-        text: "Switched-on apps use your regular internet connection."
+        text: page.payload.splitMode === "include"
+            ? "Only switched-on apps use the VPN; everything else uses your regular connection."
+            : "Switched-on apps use your regular internet connection."
         opacity: 0.7
         wrapMode: Text.Wrap
         Layout.fillWidth: true

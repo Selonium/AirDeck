@@ -120,9 +120,16 @@ ColumnLayout {
 
     QQC2.ToolButton {
         Layout.alignment: Qt.AlignHCenter
-        visible: (page.status.bypassCount || 0) > 0
+        visible: page.status.splitMode === "include" || (page.status.bypassCount || 0) > 0
         icon.name: "applications-all"
-        text: page.status.bypassCount === 1 ? "1 app bypasses the VPN" : (page.status.bypassCount || 0) + " apps bypass the VPN"
+        text: {
+            const n = page.status.bypassCount || 0
+            if (page.status.splitMode === "include") {
+                if (n === 0) return "Only selected apps use the VPN (none selected)"
+                return n === 1 ? "Only 1 app uses the VPN" : "Only " + n + " apps use the VPN"
+            }
+            return n === 1 ? "1 app bypasses the VPN" : n + " apps bypass the VPN"
+        }
         onClicked: page.openTab(2)
     }
 

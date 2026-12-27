@@ -1,5 +1,5 @@
 use airdeck_core::split_ipc::{
-    BypassRule, HELPER_SOCKET_PATH, HelperRequest, HelperResponse, HelperStatus,
+    BypassRule, HELPER_SOCKET_PATH, HelperRequest, HelperResponse, HelperStatus, SplitMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,11 +26,14 @@ struct PersistedConfig {
     rules: Vec<BypassRule>,
     #[serde(default)]
     kill_switch: bool,
+    #[serde(default)]
+    split_mode: SplitMode,
 }
 
 struct DaemonState {
     rules: Vec<BypassRule>,
     kill_switch: bool,
+    split_mode: SplitMode,
     allowed_vpn_ips: Vec<String>,
     last_tun_ips: HashSet<IpAddr>,
     routing_active: bool,
@@ -40,21 +43,22 @@ struct DaemonState {
 
 impl DaemonState {
     fn load() -> Self {
-        let (rules, kill_switch) = fs::read_to_string(RULES_FILE)
+        let (rules, kill_switch, split_mode) = fs::read_to_string(RULES_FILE)
             .ok()
             .and_then(|s| {
                 if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&s) {
-                    Some((cfg.rules, cfg.kill_switch))
+                    Some((cfg.rules, cfg.kill_switch, cfg.split_mode))
                 } else {
                     serde_json::from_str::<Vec<BypassRule>>(&s)
                         .ok()
-                        .map(|r| (r, false))
+                        .map(|r| (r, false, SplitMode::Exclude))
                 }
             })
             .unwrap_or_default();
         Self {
             rules,
             kill_switch,
+            split_mode,
             allowed_vpn_ips: Vec::new(),
             last_tun_ips: read_interface_ips("tun0"),
             routing_active: false,
@@ -70,6 +74,7 @@ impl DaemonState {
         let cfg = PersistedConfig {
             rules: self.rules.clone(),
             kill_switch: self.kill_switch,
+            split_mode: self.split_mode,
         };
         let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         fs::write(RULES_FILE, body).map_err(|e| e.to_string())
@@ -81,6 +86,7 @@ impl DaemonState {
             wan_interface: self.wan_interface.clone(),
             bypassed_pids: self.bypassed_pids,
             kill_switch: self.kill_switch,
+            split_mode: self.split_mode,
             rules: self.rules.clone(),
         }
     }
@@ -199,12 +205,61 @@ fn sync_bluetit_filter_accept(enable: bool) {
     }
 }
 
-fn sync_network_rules(has_rules: bool) -> (bool, Option<String>) {
+fn build_split_nft_script(wan_if: &str, mode: SplitMode) -> String {
+    match mode {
+        SplitMode::Exclude => format!(
+            "table inet airdeck_split
+delete table inet airdeck_split
+table inet airdeck_split {{
+    chain output_route {{
+        type route hook output priority mangle; policy accept;
+        socket cgroupv2 level 1 \"airdeck-bypass\" meta l4proto {{ tcp, udp, icmp }} ip daddr != {{ 127.0.0.0/8, 10.128.0.0/16, 100.64.0.0/10, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 }} meta mark set {FWMARK_HEX}
+    }}
+    chain output_filter {{
+        type filter hook output priority -10; policy accept;
+        socket cgroupv2 level 1 \"airdeck-bypass\" ip6 daddr != {{ ::1, fd7d:76ee:e68f:a993::1, fe80::/10, fc00::/7, ff00::/8 }} reject
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        meta mark {FWMARK_HEX} oifname \"{wan_if}\" masquerade
+    }}
+}}
+"
+        ),
+        SplitMode::Include => format!(
+            "table inet airdeck_split
+delete table inet airdeck_split
+table inet airdeck_split {{
+    chain output_route {{
+        type route hook output priority mangle; policy accept;
+        socket cgroupv2 level 1 \"airdeck-bypass\" return
+        meta mark & 0x00ff0000 != 0 return
+        ip daddr {{ 127.0.0.0/8, 10.128.0.0/16, 100.64.0.0/10, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 }} return
+        meta l4proto {{ tcp, udp, icmp }} meta mark set {FWMARK_HEX}
+    }}
+    chain output_filter {{
+        type filter hook output priority -10; policy accept;
+        socket cgroupv2 level 1 \"airdeck-bypass\" return
+        ip6 daddr {{ ::1, fd7d:76ee:e68f:a993::1, fe80::/10, fc00::/7, ff00::/8, 2a03:b0c0:0:1010::9b:c001 }} return
+        meta l4proto ipv6-icmp return
+        reject
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority srcnat; policy accept;
+        meta mark {FWMARK_HEX} oifname \"{wan_if}\" masquerade
+    }}
+}}
+"
+        ),
+    }
+}
+
+fn sync_network_rules(mode: SplitMode, has_rules: bool, tun_up: bool) -> (bool, Option<String>) {
     let Some((wan_if, wan_gw)) = detect_wan_gateway() else {
         return (false, None);
     };
 
-    if !has_rules {
+    if !(tun_up && (mode == SplitMode::Include || has_rules)) {
         let _ = Command::new("nft")
             .args(["delete", "table", "inet", "airdeck_split"])
             .output();
@@ -273,30 +328,12 @@ fn sync_network_rules(has_rules: bool) -> (bool, Option<String>) {
     }
 
     // 3. Configure nftables cgroupv2 rules:
-    //    - Mark non-loopback, non-AirVPN-DNS IPv4 packets with 0x616972 so they route out `wan_if`.
-    //      (Exempting 10.128.0.0/16 allows /etc/resolv.conf -> 10.128.0.1 pushed DNS to still resolve!)
-    //    - Reject non-DNS IPv6 packets from bypassed apps (`reject`) so dual-stack browsers
-    //      immediately fall back via Happy Eyeballs (<1ms) to IPv4 WAN instead of leaking over tun0 IPv6!
+    //    - Exclude mode: mark selected apps (`airdeck-bypass`) with 0x616972 so they route out `wan_if`.
+    //    - Include mode: mark everything except `airdeck-bypass` (and Tailscale fwmark/LAN/DNS) out `wan_if`.
+    //    - Reject non-DNS IPv6 packets on WAN-routed traffic so dual-stack apps fall back to IPv4 WAN
+    //      instead of leaking over tun0 IPv6.
     //    - Masquerade marked packets leaving `wan_if` so sockets initially bound to tun0's IP get WAN source IP.
-    let nft_script = format!(
-        "table inet airdeck_split
-delete table inet airdeck_split
-table inet airdeck_split {{
-    chain output_route {{
-        type route hook output priority mangle; policy accept;
-        socket cgroupv2 level 1 \"airdeck-bypass\" meta l4proto {{ tcp, udp }} ip daddr != {{ 127.0.0.0/8, 10.128.0.0/16 }} meta mark set {FWMARK_HEX}
-    }}
-    chain output_filter {{
-        type filter hook output priority -10; policy accept;
-        socket cgroupv2 level 1 \"airdeck-bypass\" ip6 daddr != {{ ::1, fd7d:76ee:e68f:a993::1, fe80::/10 }} reject
-    }}
-    chain postrouting {{
-        type nat hook postrouting priority srcnat; policy accept;
-        meta mark {FWMARK_HEX} oifname \"{wan_if}\" masquerade
-    }}
-}}
-"
-    );
+    let nft_script = build_split_nft_script(&wan_if, mode);
 
     if let Ok(mut child) = Command::new("nft")
         .arg("-f")
@@ -554,54 +591,45 @@ fn detect_active_wg_endpoints() -> Vec<String> {
     ips
 }
 
-fn sync_kill_switch(enabled: bool, extra_ips: &[String]) {
-    if !enabled {
-        let _ = Command::new("nft")
-            .args(["delete", "table", "inet", "airdeck_killswitch"])
-            .output();
-        return;
-    }
-
-    let mut v4_eps: Vec<String> = Vec::new();
-    let mut v6_eps: Vec<String> = Vec::new();
-    for raw in extra_ips
-        .iter()
-        .cloned()
-        .chain(detect_active_wg_endpoints())
-    {
-        match raw.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => {
-                let s = ip.to_string();
-                if !v4_eps.contains(&s) {
-                    v4_eps.push(s);
+fn build_killswitch_nft_script(mode: SplitMode, extra_ips: &[String]) -> String {
+    match mode {
+        SplitMode::Exclude => {
+            let mut v4_eps: Vec<String> = Vec::new();
+            let mut v6_eps: Vec<String> = Vec::new();
+            for raw in extra_ips {
+                match raw.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(ip)) => {
+                        let s = ip.to_string();
+                        if !v4_eps.contains(&s) {
+                            v4_eps.push(s);
+                        }
+                    }
+                    Ok(IpAddr::V6(ip)) => {
+                        let s = ip.to_string();
+                        if !v6_eps.contains(&s) {
+                            v6_eps.push(s);
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
-            Ok(IpAddr::V6(ip)) => {
-                let s = ip.to_string();
-                if !v6_eps.contains(&s) {
-                    v6_eps.push(s);
-                }
+
+            let mut extra_rules = String::new();
+            if !v4_eps.is_empty() {
+                extra_rules.push_str(&format!(
+                    "        ip daddr {{ {} }} accept\n",
+                    v4_eps.join(", ")
+                ));
             }
-            Err(_) => {}
-        }
-    }
+            if !v6_eps.is_empty() {
+                extra_rules.push_str(&format!(
+                    "        ip6 daddr {{ {} }} accept\n",
+                    v6_eps.join(", ")
+                ));
+            }
 
-    let mut extra_rules = String::new();
-    if !v4_eps.is_empty() {
-        extra_rules.push_str(&format!(
-            "        ip daddr {{ {} }} accept\n",
-            v4_eps.join(", ")
-        ));
-    }
-    if !v6_eps.is_empty() {
-        extra_rules.push_str(&format!(
-            "        ip6 daddr {{ {} }} accept\n",
-            v6_eps.join(", ")
-        ));
-    }
-
-    let nft_script = format!(
-        "table inet airdeck_killswitch
+            format!(
+                "table inet airdeck_killswitch
 delete table inet airdeck_killswitch
 table inet airdeck_killswitch {{
     chain output {{
@@ -619,7 +647,42 @@ table inet airdeck_killswitch {{
     }}
 }}
 "
-    );
+            )
+        }
+        SplitMode::Include => "table inet airdeck_killswitch
+delete table inet airdeck_killswitch
+table inet airdeck_killswitch {
+    chain output {
+        type filter hook output priority filter - 5; policy drop;
+        socket cgroupv2 level 1 != \"airdeck-bypass\" accept
+        oifname \"lo\" accept
+        oifname \"tun*\" accept
+        oifname \"wg*\" accept
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept
+        ip6 daddr { fe80::/10, fc00::/7, ff00::/8 } accept
+        meta l4proto ipv6-icmp accept
+        reject
+    }
+}
+"
+        .to_string(),
+    }
+}
+
+fn sync_kill_switch(enabled: bool, mode: SplitMode, extra_ips: &[String]) {
+    if !enabled {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "airdeck_killswitch"])
+            .output();
+        return;
+    }
+
+    let combined_ips: Vec<String> = extra_ips
+        .iter()
+        .cloned()
+        .chain(detect_active_wg_endpoints())
+        .collect();
+    let nft_script = build_killswitch_nft_script(mode, &combined_ips);
 
     if let Ok(mut child) = Command::new("nft")
         .arg("-f")
@@ -738,7 +801,8 @@ fn should_flush_wan_socket(
     users_col: Option<&str>,
     wan_ips: &HashSet<IpAddr>,
     exempt_peers: &HashSet<IpAddr>,
-    bypass_pids: &HashSet<u32>,
+    selected_pids: &HashSet<u32>,
+    mode: SplitMode,
 ) -> bool {
     if !wan_ips.contains(&local_ip) {
         return false;
@@ -759,13 +823,13 @@ fn should_flush_wan_socket(
     {
         return false;
     }
-    if bypass_pids
+    let in_selected = selected_pids
         .iter()
-        .any(|pid| users.contains(&format!("pid={pid},")))
-    {
-        return false;
+        .any(|pid| users.contains(&format!("pid={pid},")));
+    match mode {
+        SplitMode::Exclude => !in_selected,
+        SplitMode::Include => in_selected,
     }
-    true
 }
 
 /// Immediately kill sockets still bound to removed `tun0` IP(s) on disconnect or server switch.
@@ -778,11 +842,12 @@ fn flush_sockets_for_src_ips(dead_ips: &[IpAddr]) {
 }
 
 /// Immediately reset stale established public sockets bound to the physical WAN IP when the VPN
-/// comes up, so apps reconnect over `tun0` instead of hanging 15-30s on dead flows.
+/// comes up, so apps that should use the VPN reconnect over `tun0` instead of hanging on dead flows.
 fn flush_stale_wan_sockets(
     wan_if: &str,
     exempt_peers: &HashSet<IpAddr>,
-    bypass_pids: &HashSet<u32>,
+    selected_pids: &HashSet<u32>,
+    mode: SplitMode,
 ) {
     let wan_ips = read_interface_ips(wan_if);
     if wan_ips.is_empty() {
@@ -812,7 +877,8 @@ fn flush_stale_wan_sockets(
             cols.get(6).copied(),
             &wan_ips,
             exempt_peers,
-            bypass_pids,
+            selected_pids,
+            mode,
         ) {
             continue;
         }
@@ -834,14 +900,87 @@ fn flush_stale_wan_sockets(
     }
 }
 
+/// Immediately kill stale `tun0` sockets for non-selected apps when switching to Include mode
+/// so they seamlessly re-establish over the normal WAN connection.
+fn flush_stale_tun_sockets_for_unselected(
+    tun_ips: &HashSet<IpAddr>,
+    exempt_peers: &HashSet<IpAddr>,
+    selected_pids: &HashSet<u32>,
+) {
+    if tun_ips.is_empty() {
+        return;
+    }
+    let Ok(out) = Command::new("ss")
+        .args(["-H", "-tupn", "state", "established"])
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Some((local_ip, local_port)) = parse_host_port(cols[4]) else {
+            continue;
+        };
+        let Some((peer_ip, peer_port)) = parse_host_port(cols[5]) else {
+            continue;
+        };
+        if !should_flush_wan_socket(
+            local_ip,
+            peer_ip,
+            cols.get(6).copied(),
+            tun_ips,
+            exempt_peers,
+            selected_pids,
+            SplitMode::Exclude,
+        ) {
+            continue;
+        }
+        let _ = Command::new("ss")
+            .args([
+                "-K",
+                "src",
+                &fmt_ss_ip(local_ip),
+                "sport",
+                "=",
+                &format!(":{local_port}"),
+                "dst",
+                &fmt_ss_ip(peer_ip),
+                "dport",
+                "=",
+                &format!(":{peer_port}"),
+            ])
+            .output();
+    }
+}
+
+fn collect_exempt_peers(allowed_vpn_ips: &[String]) -> HashSet<IpAddr> {
+    let mut exempt_peers: HashSet<IpAddr> = HashSet::new();
+    for raw in AIRVPN_BOOTSTRAP_IPS
+        .iter()
+        .copied()
+        .chain(allowed_vpn_ips.iter().map(String::as_str))
+        .chain(detect_active_wg_endpoints().iter().map(String::as_str))
+    {
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            exempt_peers.insert(ip);
+        }
+    }
+    exempt_peers
+}
+
 fn reconcile(state: &mut DaemonState, flush_changed_sockets: bool) {
-    let (active, wan) = sync_network_rules(!state.rules.is_empty());
+    let current_tun_ips = read_interface_ips("tun0");
+    let tun_up = !current_tun_ips.is_empty();
+    let (active, wan) = sync_network_rules(state.split_mode, !state.rules.is_empty(), tun_up);
     let (count, changed) = sync_processes(&state.rules);
     if flush_changed_sockets && !changed.is_empty() {
         close_stale_sockets_for_pids(&changed);
     }
 
-    let current_tun_ips = read_interface_ips("tun0");
     let dead_tun_ips: Vec<IpAddr> = state
         .last_tun_ips
         .difference(&current_tun_ips)
@@ -850,25 +989,15 @@ fn reconcile(state: &mut DaemonState, flush_changed_sockets: bool) {
     if !dead_tun_ips.is_empty() {
         flush_sockets_for_src_ips(&dead_tun_ips);
     }
-    if state.last_tun_ips.is_empty() && !current_tun_ips.is_empty() {
-        let mut exempt_peers: HashSet<IpAddr> = HashSet::new();
-        for raw in AIRVPN_BOOTSTRAP_IPS
-            .iter()
-            .copied()
-            .chain(state.allowed_vpn_ips.iter().map(String::as_str))
-            .chain(detect_active_wg_endpoints().iter().map(String::as_str))
-        {
-            if let Ok(ip) = raw.parse::<IpAddr>() {
-                exempt_peers.insert(ip);
-            }
-        }
+    if state.last_tun_ips.is_empty() && tun_up {
+        let exempt_peers = collect_exempt_peers(&state.allowed_vpn_ips);
         if let Some(ref wan_if) = wan {
-            flush_stale_wan_sockets(wan_if, &exempt_peers, &read_bypass_pids());
+            flush_stale_wan_sockets(wan_if, &exempt_peers, &read_bypass_pids(), state.split_mode);
         }
     }
     state.last_tun_ips = current_tun_ips;
 
-    sync_kill_switch(state.kill_switch, &state.allowed_vpn_ips);
+    sync_kill_switch(state.kill_switch, state.split_mode, &state.allowed_vpn_ips);
     state.bypassed_pids = count;
     state.routing_active = active;
     state.wan_interface = wan;
@@ -948,7 +1077,34 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                 if let Err(e) = st.save_config() {
                     HelperResponse::Error { message: e }
                 } else {
-                    sync_kill_switch(st.kill_switch, &st.allowed_vpn_ips);
+                    sync_kill_switch(st.kill_switch, st.split_mode, &st.allowed_vpn_ips);
+                    HelperResponse::Ok {
+                        data: st.to_status(),
+                    }
+                }
+            }
+            Ok(HelperRequest::SetSplitMode { mode }) => {
+                let mut st = state.lock().await;
+                let changed = st.split_mode != mode;
+                st.split_mode = mode;
+                if let Err(e) = st.save_config() {
+                    HelperResponse::Error { message: e }
+                } else {
+                    reconcile(&mut st, true);
+                    if changed && !st.last_tun_ips.is_empty() {
+                        let exempt_peers = collect_exempt_peers(&st.allowed_vpn_ips);
+                        let selected = read_bypass_pids();
+                        if let Some(ref wan_if) = st.wan_interface {
+                            flush_stale_wan_sockets(wan_if, &exempt_peers, &selected, mode);
+                        }
+                        if mode == SplitMode::Include {
+                            flush_stale_tun_sockets_for_unselected(
+                                &st.last_tun_ips,
+                                &exempt_peers,
+                                &selected,
+                            );
+                        }
+                    }
                     HelperResponse::Ok {
                         data: st.to_status(),
                     }
@@ -961,7 +1117,7 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                     .filter(|s| s.parse::<IpAddr>().is_ok())
                     .collect();
                 if st.kill_switch {
-                    sync_kill_switch(true, &st.allowed_vpn_ips);
+                    sync_kill_switch(true, st.split_mode, &st.allowed_vpn_ips);
                 }
                 HelperResponse::Ok {
                     data: st.to_status(),
@@ -1090,6 +1246,7 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
         // Bypassed app PID
         assert!(!should_flush_wan_socket(
@@ -1099,6 +1256,26 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
+        ));
+        // Include mode: only selected PIDs are flushed
+        assert!(!should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"electron\",pid=1234,fd=25))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+            SplitMode::Include,
+        ));
+        assert!(should_flush_wan_socket(
+            local,
+            pub_peer,
+            Some("users:((\"Discord\",pid=4242,fd=18))"),
+            &wan_ips,
+            &exempt,
+            &bypass,
+            SplitMode::Include,
         ));
         // Exempt VPN endpoint
         assert!(!should_flush_wan_socket(
@@ -1108,6 +1285,7 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
         // LAN / Tailscale peers
         assert!(!should_flush_wan_socket(
@@ -1117,6 +1295,7 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
         assert!(!should_flush_wan_socket(
             local,
@@ -1125,6 +1304,7 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
         // Protected daemons and kernel sockets
         assert!(!should_flush_wan_socket(
@@ -1134,6 +1314,7 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
         assert!(!should_flush_wan_socket(
             local,
@@ -1142,7 +1323,46 @@ mod tests {
             &wan_ips,
             &exempt,
             &bypass,
+            SplitMode::Exclude,
         ));
-        assert!(!should_flush_wan_socket(local, pub_peer, None, &wan_ips, &exempt, &bypass));
+        assert!(!should_flush_wan_socket(
+            local,
+            pub_peer,
+            None,
+            &wan_ips,
+            &exempt,
+            &bypass,
+            SplitMode::Exclude,
+        ));
+    }
+
+    #[test]
+    fn builds_split_nft_script_for_both_modes() {
+        let exclude = build_split_nft_script("enp34s0", SplitMode::Exclude);
+        assert!(exclude.contains("socket cgroupv2 level 1 \"airdeck-bypass\" meta l4proto { tcp, udp, icmp } ip daddr != {"));
+        assert!(exclude.contains("100.64.0.0/10"));
+        assert!(exclude.contains("meta mark 0x616972 oifname \"enp34s0\" masquerade"));
+
+        let include = build_split_nft_script("enp34s0", SplitMode::Include);
+        assert!(include.contains("socket cgroupv2 level 1 \"airdeck-bypass\" return"));
+        assert!(include.contains("meta mark & 0x00ff0000 != 0 return"));
+        assert!(include.contains("100.64.0.0/10"));
+        assert!(include.contains("meta l4proto { tcp, udp, icmp } meta mark set 0x616972"));
+        assert!(include.contains("2a03:b0c0:0:1010::9b:c001"));
+    }
+
+    #[test]
+    fn builds_killswitch_nft_script_for_both_modes() {
+        let exclude = build_killswitch_nft_script(SplitMode::Exclude, &["85.203.39.162".into()]);
+        assert!(exclude.contains("policy drop;"));
+        assert!(exclude.contains("meta mark 0x616972 accept"));
+        assert!(exclude.contains("85.203.39.162"));
+        assert!(!exclude.contains("socket cgroupv2"));
+
+        let include = build_killswitch_nft_script(SplitMode::Include, &["85.203.39.162".into()]);
+        assert!(include.contains("policy drop;"));
+        assert!(include.contains("socket cgroupv2 level 1 != \"airdeck-bypass\" accept"));
+        assert!(include.contains("oifname \"tun*\" accept"));
+        assert!(include.contains("reject"));
     }
 }

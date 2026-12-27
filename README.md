@@ -16,7 +16,7 @@ AirDeck is a Mullvad-style tray client for AirVPN on Linux that blends natively 
 
 ## Features
 
-- **Easy Split Tunneling** — Simple toggle switches for running and installed apps to bypass the VPN immediately. No terminal wrappers or restarting your browser.
+- **Easy Split Tunneling** — Simple toggle switches for running and installed apps, with both **Exclude mode** (selected apps bypass the VPN) and **Include mode** (only selected apps use the VPN). No terminal wrappers or restarting your browser.
 - **Smart Auto-Selection** — Automatically picks the lowest-load server in your chosen country, or the fastest country and lowest-load server overall.
 - **Country & Server List** — Browse and search 250+ AirVPN servers and countries, sorted by ping, server load, or name (cached for offline use).
 - **Kill Switch** — Optional always-on kill switch (off by default) that blocks internet access whenever the VPN is disconnected, while keeping LAN access and bypassed apps working.
