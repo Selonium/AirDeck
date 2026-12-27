@@ -2,6 +2,7 @@
 //! display-ready JSON snapshots to QML through the bridge.
 
 use crate::bridge::{self, Channel, qobject};
+use crate::instance;
 use crate::tray::{AirDeckTray, TrayCommand, spawn_tray};
 use airdeck_core::apps::{DesktopApp, discover_apps};
 use airdeck_core::bluetit::{
@@ -10,8 +11,8 @@ use airdeck_core::bluetit::{
     save_preferences,
 };
 use airdeck_core::servers::{
-    AirServer, CountrySummary, SortBy, fetch_servers, probe_latencies, select_best_server,
-    sort_servers, summarize_countries,
+    AirServer, CountrySummary, SortBy, fetch_servers, load_cached_servers, probe_latencies,
+    save_cached_servers, select_best_server, sort_servers, summarize_countries,
 };
 use airdeck_core::split_ipc::{HelperRequest, HelperStatus, send_request};
 use airdeck_core::tab_proxy::{
@@ -36,6 +37,7 @@ pub enum Event {
     DisconnectFinished(u64),
     TabProxyPolled(TabProxyStatus),
     TabProxyDone(Result<(), String>),
+    RaiseWindow(Option<i32>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,7 @@ struct Controller {
     active_tab: String,
     popup_seq: u64,
     popup_anchor: Option<(i32, i32)>,
+    popup_force_show: bool,
     initial_tab: i32,
 
     sent: [String; 5],
@@ -141,10 +144,37 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         });
     }
 
+    // Listen for second-instance raise commands from `instance::acquire_or_notify`.
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let sock = instance::sock_path();
+            let _ = std::fs::remove_file(&sock);
+            let Ok(listener) = tokio::net::UnixListener::bind(&sock) else {
+                return;
+            };
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let trimmed = line.trim();
+                    let tab_idx = trimmed.strip_prefix("tab ").map(tab_name_to_index);
+                    if tx.send(Event::RaiseWindow(tab_idx)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     let Credentials { username, password } = load_credentials();
     let prefs = load_preferences();
     let start_hidden = std::env::args().any(|a| a == "--tray" || a == "--minimized");
     let initial_tab = parse_initial_tab_index();
+    let mut cached_servers = load_cached_servers();
+    sort_servers(&mut cached_servers, SortBy::Ping);
+    let cached_countries = summarize_countries(&cached_servers);
 
     let mut c = Controller {
         tx: tx.clone(),
@@ -155,8 +185,8 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         last_rx_tx: None,
         down_mbps: 0.0,
         up_mbps: 0.0,
-        servers: Vec::new(),
-        countries: Vec::new(),
+        servers: cached_servers,
+        countries: cached_countries,
         servers_loading: true,
         target: prefs
             .last_connected_country
@@ -166,7 +196,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         last_country: prefs.last_connected_country,
         sort_by: SortBy::Ping,
         protocol: VpnProtocol::WireGuard,
-        kill_switch: true,
+        kill_switch: false,
         username,
         password,
         settings_error: None,
@@ -178,6 +208,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         active_tab: ["vpn", "locations", "apps", "settings"][initial_tab as usize].into(),
         popup_seq: 0,
         popup_anchor: None,
+        popup_force_show: false,
         initial_tab,
         sent: Default::default(),
     };
@@ -294,6 +325,7 @@ impl Controller {
 
             Event::ServersLoaded(Ok(mut list)) => {
                 self.servers_loading = false;
+                save_cached_servers(&list);
                 sort_servers(&mut list, self.sort_by);
                 self.countries = summarize_countries(&list);
                 self.servers = list;
@@ -301,7 +333,9 @@ impl Controller {
             }
             Event::ServersLoaded(Err(e)) => {
                 self.servers_loading = false;
-                if matches!(self.phase, Phase::Disconnected { error: None }) {
+                if self.servers.is_empty()
+                    && matches!(self.phase, Phase::Disconnected { error: None })
+                {
                     self.phase = Phase::Disconnected {
                         error: Some(format!("Couldn't load the server list: {e}")),
                     };
@@ -316,12 +350,27 @@ impl Controller {
             Event::AppsScanned(apps, helper) => {
                 self.apps = apps;
                 if let Ok(h) = helper {
+                    self.kill_switch = h.kill_switch;
                     self.helper = Some(h);
                 }
             }
-            Event::SplitUpdated(Ok(h)) => self.helper = Some(h),
+            Event::SplitUpdated(Ok(h)) => {
+                self.kill_switch = h.kill_switch;
+                self.helper = Some(h);
+                self.settings_error = None;
+            }
             Event::SplitUpdated(Err(e)) => {
-                self.settings_error = Some(format!("Split tunneling service isn't running: {e}"))
+                self.settings_error = Some(format!("Split tunneling service error: {e}"));
+                if let Some(h) = &self.helper {
+                    self.kill_switch = h.kill_switch;
+                }
+            }
+            Event::RaiseWindow(tab_idx) => {
+                if let Some(idx) = tab_idx {
+                    self.initial_tab = idx;
+                }
+                self.popup_force_show = true;
+                self.popup_seq += 1;
             }
 
             Event::ConnectFinished(op, res) => {
@@ -406,7 +455,16 @@ impl Controller {
                     let _ = tx.send(Event::SplitUpdated(res));
                 });
             }
-            "kill_switch" => self.kill_switch = b("value"),
+            "kill_switch" => {
+                let enabled = b("value");
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let res = send_request(&HelperRequest::SetKillSwitch { enabled })
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Event::SplitUpdated(res));
+                });
+            }
             "protocol" => {
                 self.protocol = if s("value") == "openvpn" {
                     VpnProtocol::OpenVpn
@@ -469,6 +527,7 @@ impl Controller {
         match cmd {
             TrayCommand::Show => {
                 if !self.window_visible {
+                    self.popup_force_show = true;
                     self.popup_seq += 1;
                 }
             }
@@ -476,6 +535,7 @@ impl Controller {
                 if pos.is_some() {
                     self.popup_anchor = pos;
                 }
+                self.popup_force_show = false;
                 self.popup_seq += 1;
             }
             TrayCommand::QuickConnect => {
@@ -546,7 +606,17 @@ impl Controller {
         let tx = self.tx.clone();
         let proto = self.protocol;
         let lock = self.kill_switch;
+        let ips = if !server.entry_ipv4s.is_empty() {
+            server.entry_ipv4s.clone()
+        } else if !server.ipv4.is_empty() {
+            vec![server.ipv4.clone()]
+        } else {
+            Vec::new()
+        };
         tokio::spawn(async move {
+            if !ips.is_empty() {
+                let _ = send_request(&HelperRequest::SetVpnEndpoints { ips }).await;
+            }
             let res = connect_and_wait(&name, proto, lock)
                 .await
                 .map_err(|e| e.to_string());
@@ -825,7 +895,13 @@ impl Controller {
 
     fn popup_json(&self) -> Value {
         let (ax, ay) = self.popup_anchor.unwrap_or((-1, -1));
-        json!({ "seq": self.popup_seq, "ax": ax, "ay": ay, "initialTab": self.initial_tab })
+        json!({
+            "seq": self.popup_seq,
+            "ax": ax,
+            "ay": ay,
+            "initialTab": self.initial_tab,
+            "forceShow": self.popup_force_show,
+        })
     }
 
     fn publish(&mut self) {
@@ -846,17 +922,21 @@ impl Controller {
     }
 }
 
+fn tab_name_to_index(val: &str) -> i32 {
+    match val {
+        "locations" => 1,
+        "apps" | "split" => 2,
+        "settings" | "browser" => 3,
+        _ => 0,
+    }
+}
+
 fn parse_initial_tab_index() -> i32 {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--tab" {
             if let Some(val) = args.next() {
-                return match val.as_str() {
-                    "locations" => 1,
-                    "apps" | "split" => 2,
-                    "settings" | "browser" => 3,
-                    _ => 0,
-                };
+                return tab_name_to_index(&val);
             }
         }
     }

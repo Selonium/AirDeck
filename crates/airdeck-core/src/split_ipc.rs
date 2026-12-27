@@ -32,6 +32,12 @@ pub enum HelperRequest {
         exec_names: Vec<String>,
         enabled: bool,
     },
+    SetKillSwitch {
+        enabled: bool,
+    },
+    SetVpnEndpoints {
+        ips: Vec<String>,
+    },
     RefreshNow,
 }
 
@@ -40,6 +46,8 @@ pub struct HelperStatus {
     pub routing_active: bool,
     pub wan_interface: Option<String>,
     pub bypassed_pids: usize,
+    #[serde(default)]
+    pub kill_switch: bool,
     pub rules: Vec<BypassRule>,
 }
 

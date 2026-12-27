@@ -2,13 +2,28 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 static GOLDCREST_MUTEX: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static CONNECT_CANCEL: OnceLock<Notify> = OnceLock::new();
+static CONNECT_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn cancel_notifier() -> &'static Notify {
+    CONNECT_CANCEL.get_or_init(Notify::new)
+}
+
+/// Immediately abort any in-flight `goldcrest --air-connect` command without waiting for
+/// `GOLDCREST_MUTEX`.
+pub fn cancel_connect() {
+    CONNECT_GEN.fetch_add(1, Ordering::SeqCst);
+    cancel_notifier().notify_waiters();
+}
 
 #[derive(Debug, Error)]
 pub enum BluetitError {
@@ -170,12 +185,30 @@ fn find_goldcrest() -> Option<PathBuf> {
     None
 }
 
-async fn run_goldcrest(args: &[&str]) -> Result<String, BluetitError> {
+async fn run_goldcrest(
+    args: &[&str],
+    timeout: Duration,
+    cancel_gen: Option<u64>,
+) -> Result<String, BluetitError> {
     let lock = GOLDCREST_MUTEX.get_or_init(|| AsyncMutex::new(()));
-    let _guard = lock.lock().await;
+    let _guard = if let Some(expected_gen) = cancel_gen {
+        tokio::select! {
+            g = lock.lock() => g,
+            _ = wait_cancelled(expected_gen) => {
+                return Err(BluetitError::CommandFailed("Connection cancelled.".into()));
+            }
+            _ = tokio::time::sleep(timeout) => {
+                return Err(BluetitError::Timeout);
+            }
+        }
+    } else {
+        tokio::time::timeout(timeout, lock.lock())
+            .await
+            .map_err(|_| BluetitError::Timeout)?
+    };
 
     for attempt in 0..4 {
-        match run_goldcrest_once(args).await {
+        match run_goldcrest_once(args, timeout, cancel_gen).await {
             Ok(out) => return Ok(out),
             Err(BluetitError::CommandFailed(msg))
                 if msg.contains("not primary owner") && attempt < 3 =>
@@ -188,10 +221,54 @@ async fn run_goldcrest(args: &[&str]) -> Result<String, BluetitError> {
     unreachable!()
 }
 
-async fn run_goldcrest_once(args: &[&str]) -> Result<String, BluetitError> {
+async fn wait_cancelled(expected_gen: u64) {
+    let notify = cancel_notifier();
+    loop {
+        if CONNECT_GEN.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        notify.notified().await;
+    }
+}
+
+async fn spawn_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel_gen: Option<u64>,
+) -> Result<std::process::Output, BluetitError> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn()?;
+    if let Some(expected_gen) = cancel_gen {
+        if CONNECT_GEN.load(Ordering::SeqCst) != expected_gen {
+            return Err(BluetitError::CommandFailed("Connection cancelled.".into()));
+        }
+        tokio::select! {
+            res = child.wait_with_output() => Ok(res?),
+            _ = tokio::time::sleep(timeout) => Err(BluetitError::Timeout),
+            _ = wait_cancelled(expected_gen) => {
+                Err(BluetitError::CommandFailed("Connection cancelled.".into()))
+            }
+        }
+    } else {
+        tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .map_err(|_| BluetitError::Timeout)?
+            .map_err(BluetitError::Io)
+    }
+}
+
+async fn run_goldcrest_once(
+    args: &[&str],
+    timeout: Duration,
+    cancel_gen: Option<u64>,
+) -> Result<String, BluetitError> {
     let bin = find_goldcrest().ok_or(BluetitError::NotInstalled)?;
 
-    let direct = Command::new(&bin).args(args).output().await?;
+    let mut direct_cmd = Command::new(&bin);
+    direct_cmd.args(args);
+    let direct = spawn_with_timeout(&mut direct_cmd, timeout, cancel_gen).await?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&direct.stdout),
@@ -214,7 +291,7 @@ async fn run_goldcrest_once(args: &[&str]) -> Result<String, BluetitError> {
         cmd.args(["-n", "-u", &user, "-g", "airvpn"]);
         cmd.arg(&bin);
         cmd.args(args);
-        if let Ok(out) = cmd.output().await {
+        if let Ok(out) = spawn_with_timeout(&mut cmd, timeout, cancel_gen).await {
             let text = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -278,7 +355,7 @@ pub fn read_tun_bytes() -> (u64, u64) {
 }
 
 pub async fn query_status() -> VpnState {
-    match run_goldcrest(&["--bluetit-status"]).await {
+    match run_goldcrest(&["--bluetit-status"], Duration::from_secs(8), None).await {
         Ok(out) => parse_status(&out),
         Err(BluetitError::NotInstalled) => {
             VpnState::Unavailable("AirVPN Bluetit service is not installed.".into())
@@ -396,29 +473,59 @@ pub async fn connect_and_wait(
     network_lock: bool,
 ) -> Result<ConnectionInfo, BluetitError> {
     let lock_arg = if network_lock { "on" } else { "off" };
+    let attempt_gen = CONNECT_GEN.load(Ordering::SeqCst);
 
     // Cleanly tear down an existing connection first if one is active.
     if matches!(query_status().await, VpnState::Connected(_)) {
-        let _ = disconnect_and_wait().await;
+        let _ = run_goldcrest(&["--disconnect"], Duration::from_secs(8), Some(attempt_gen)).await;
+        let stop_start = Instant::now();
+        while stop_start.elapsed() < Duration::from_secs(8) {
+            if CONNECT_GEN.load(Ordering::SeqCst) != attempt_gen {
+                return Err(BluetitError::CommandFailed("Connection cancelled.".into()));
+            }
+            if matches!(query_status().await, VpnState::Disconnected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
     }
 
-    run_goldcrest(&[
-        "--air-connect",
-        "--air-vpn-type",
-        protocol.as_arg(),
-        "--air-server",
-        server_name,
-        "--network-lock",
-        lock_arg,
-        "--async",
-    ])
-    .await?;
+    let connect_res = run_goldcrest(
+        &[
+            "--air-connect",
+            "--air-vpn-type",
+            protocol.as_arg(),
+            "--air-server",
+            server_name,
+            "--network-lock",
+            lock_arg,
+            "--timeout",
+            "15",
+            "--async",
+        ],
+        Duration::from_secs(25),
+        Some(attempt_gen),
+    )
+    .await;
+
+    if let Err(err) = connect_res {
+        if matches!(err, BluetitError::Timeout) {
+            if let VpnState::Connected(info) = query_status().await {
+                return Ok(info);
+            }
+            let _ = run_goldcrest(&["--disconnect"], Duration::from_secs(8), None).await;
+        }
+        return Err(err);
+    }
 
     let start = Instant::now();
     let timeout = Duration::from_secs(24);
     let mut saw_attempt = false;
 
     while start.elapsed() < timeout {
+        if CONNECT_GEN.load(Ordering::SeqCst) != attempt_gen {
+            return Err(BluetitError::CommandFailed("Connection cancelled.".into()));
+        }
         tokio::time::sleep(Duration::from_millis(550)).await;
 
         match query_status().await {
@@ -440,15 +547,22 @@ pub async fn connect_and_wait(
         }
     }
 
+    if let VpnState::Connected(info) = query_status().await {
+        return Ok(info);
+    }
     if let Some(err) = check_recent_bluetit_failure().await {
+        let _ = run_goldcrest(&["--disconnect"], Duration::from_secs(8), None).await;
         return Err(BluetitError::CommandFailed(err));
     }
+    let _ = run_goldcrest(&["--disconnect"], Duration::from_secs(8), None).await;
     Err(BluetitError::Timeout)
 }
 
-/// Atomic disconnect: sends `--disconnect` and waits until Bluetit confirms `Disconnected`.
+/// Atomic disconnect: immediately cancels any in-flight connect command, sends `--disconnect`,
+/// and waits until Bluetit confirms `Disconnected`.
 pub async fn disconnect_and_wait() -> Result<(), BluetitError> {
-    let _ = run_goldcrest(&["--disconnect"]).await;
+    cancel_connect();
+    let _ = run_goldcrest(&["--disconnect"], Duration::from_secs(8), None).await;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         if matches!(query_status().await, VpnState::Disconnected) {

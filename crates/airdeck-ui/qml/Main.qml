@@ -62,7 +62,12 @@ QQC2.ApplicationWindow {
         const seq = popup.seq || 0
         if (seq === lastSeq) return
         lastSeq = seq
-        if (visible) {
+        if (popup.forceShow) {
+            if (popup.initialTab !== undefined && popup.initialTab >= 0) {
+                tabs.currentIndex = popup.initialTab
+            }
+            showPopover()
+        } else if (visible) {
             hidePopover()
         } else if (Date.now() - hiddenAt > 400) {
             // (Clicking the tray icon steals focus and hides us first; don't reopen in that case.)

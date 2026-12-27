@@ -43,6 +43,12 @@ struct ApiServer {
     #[serde(default)]
     ip_v4_in1: String,
     #[serde(default)]
+    ip_v4_in2: String,
+    #[serde(default)]
+    ip_v4_in3: String,
+    #[serde(default)]
+    ip_v4_in4: String,
+    #[serde(default)]
     health: String,
 }
 
@@ -58,6 +64,8 @@ pub struct AirServer {
     pub users: u32,
     pub load_pct: u16,
     pub ipv4: String,
+    #[serde(default)]
+    pub entry_ipv4s: Vec<String>,
     pub healthy: bool,
     pub ping_ms: Option<u32>,
 }
@@ -90,23 +98,57 @@ pub async fn fetch_servers() -> Result<Vec<AirServer>, ServerError> {
     let servers = resp
         .servers
         .into_iter()
-        .map(|s| AirServer {
-            name: s.public_name,
-            country_name: s.country_name,
-            country_code: s.country_code.to_uppercase(),
-            city: s.location,
-            continent: s.continent,
-            bw_mbps: s.bw,
-            bw_max_mbps: s.bw_max,
-            users: s.users,
-            load_pct: s.currentload,
-            ipv4: s.ip_v4_in1,
-            healthy: s.health.eq_ignore_ascii_case("ok"),
-            ping_ms: None,
+        .map(|s| {
+            let mut entry_ipv4s = Vec::new();
+            for ip in [s.ip_v4_in1.as_str(), s.ip_v4_in2.as_str(), s.ip_v4_in3.as_str(), s.ip_v4_in4.as_str()] {
+                let ip = ip.trim();
+                if !ip.is_empty() && !entry_ipv4s.iter().any(|existing| existing == ip) {
+                    entry_ipv4s.push(ip.to_string());
+                }
+            }
+            AirServer {
+                name: s.public_name,
+                country_name: s.country_name,
+                country_code: s.country_code.to_uppercase(),
+                city: s.location,
+                continent: s.continent,
+                bw_mbps: s.bw,
+                bw_max_mbps: s.bw_max,
+                users: s.users,
+                load_pct: s.currentload,
+                ipv4: s.ip_v4_in1,
+                entry_ipv4s,
+                healthy: s.health.eq_ignore_ascii_case("ok"),
+                ping_ms: None,
+            }
         })
         .collect();
 
     Ok(servers)
+}
+
+pub fn servers_cache_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("airdeck")
+        .join("servers.json")
+}
+
+pub fn load_cached_servers() -> Vec<AirServer> {
+    std::fs::read_to_string(servers_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<AirServer>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cached_servers(servers: &[AirServer]) {
+    let path = servers_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string(servers) {
+        let _ = std::fs::write(path, body);
+    }
 }
 
 /// Measure latency to AirVPN servers concurrently.
@@ -308,6 +350,7 @@ mod tests {
             users: 50,
             load_pct: load,
             ipv4: "1.2.3.4".into(),
+            entry_ipv4s: vec!["1.2.3.4".into()],
             healthy,
             ping_ms: ping,
         }

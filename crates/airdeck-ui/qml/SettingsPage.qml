@@ -47,7 +47,7 @@ QQC2.ScrollView {
 
             QQC2.Switch {
                 Kirigami.FormData.label: "Kill switch:"
-                text: "Block internet if the VPN drops"
+                text: "Block all internet unless VPN is connected"
                 checked: !!page.payload.killSwitch
                 onToggled: page.command({ cmd: "kill_switch", value: checked })
             }

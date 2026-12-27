@@ -1,8 +1,10 @@
 use airdeck_core::split_ipc::{
     BypassRule, HELPER_SOCKET_PATH, HelperRequest, HelperResponse, HelperStatus,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -18,8 +20,18 @@ const CGROUP_DEFAULT: &str = "/sys/fs/cgroup/airdeck-default";
 const FWMARK_HEX: &str = "0x616972";
 const ROUTE_TABLE: &str = "51820";
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedConfig {
+    #[serde(default)]
+    rules: Vec<BypassRule>,
+    #[serde(default)]
+    kill_switch: bool,
+}
+
 struct DaemonState {
     rules: Vec<BypassRule>,
+    kill_switch: bool,
+    allowed_vpn_ips: Vec<String>,
     routing_active: bool,
     wan_interface: Option<String>,
     bypassed_pids: usize,
@@ -27,23 +39,37 @@ struct DaemonState {
 
 impl DaemonState {
     fn load() -> Self {
-        let rules = fs::read_to_string(RULES_FILE)
+        let (rules, kill_switch) = fs::read_to_string(RULES_FILE)
             .ok()
-            .and_then(|s| serde_json::from_str::<Vec<BypassRule>>(&s).ok())
+            .and_then(|s| {
+                if let Ok(cfg) = serde_json::from_str::<PersistedConfig>(&s) {
+                    Some((cfg.rules, cfg.kill_switch))
+                } else {
+                    serde_json::from_str::<Vec<BypassRule>>(&s)
+                        .ok()
+                        .map(|r| (r, false))
+                }
+            })
             .unwrap_or_default();
         Self {
             rules,
+            kill_switch,
+            allowed_vpn_ips: Vec::new(),
             routing_active: false,
             wan_interface: None,
             bypassed_pids: 0,
         }
     }
 
-    fn save_rules(&self) -> Result<(), String> {
+    fn save_config(&self) -> Result<(), String> {
         if let Some(parent) = Path::new(RULES_FILE).parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let body = serde_json::to_string_pretty(&self.rules).map_err(|e| e.to_string())?;
+        let cfg = PersistedConfig {
+            rules: self.rules.clone(),
+            kill_switch: self.kill_switch,
+        };
+        let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         fs::write(RULES_FILE, body).map_err(|e| e.to_string())
     }
 
@@ -52,6 +78,7 @@ impl DaemonState {
             routing_active: self.routing_active,
             wan_interface: self.wan_interface.clone(),
             bypassed_pids: self.bypassed_pids,
+            kill_switch: self.kill_switch,
             rules: self.rules.clone(),
         }
     }
@@ -492,12 +519,127 @@ fn close_stale_sockets_for_pids(pids: &HashSet<u32>) {
     }
 }
 
+fn detect_active_wg_endpoints() -> Vec<String> {
+    let mut ips = Vec::new();
+    let Ok(out) = Command::new("wg")
+        .args(["show", "tun0", "endpoints"])
+        .output()
+    else {
+        return ips;
+    };
+    if !out.status.success() {
+        return ips;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(endpoint) = line.split_whitespace().nth(1) else {
+            continue;
+        };
+        if endpoint == "(none)" {
+            continue;
+        }
+        let host = if endpoint.starts_with('[') {
+            endpoint
+                .strip_prefix('[')
+                .and_then(|s| s.split(']').next())
+                .unwrap_or("")
+        } else {
+            endpoint.rsplit_once(':').map(|(h, _)| h).unwrap_or("")
+        };
+        if host.parse::<IpAddr>().is_ok() && !ips.iter().any(|x| x == host) {
+            ips.push(host.to_string());
+        }
+    }
+    ips
+}
+
+fn sync_kill_switch(enabled: bool, extra_ips: &[String]) {
+    if !enabled {
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "airdeck_killswitch"])
+            .output();
+        return;
+    }
+
+    let mut v4_eps: Vec<String> = Vec::new();
+    let mut v6_eps: Vec<String> = Vec::new();
+    for raw in extra_ips
+        .iter()
+        .cloned()
+        .chain(detect_active_wg_endpoints())
+    {
+        match raw.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                let s = ip.to_string();
+                if !v4_eps.contains(&s) {
+                    v4_eps.push(s);
+                }
+            }
+            Ok(IpAddr::V6(ip)) => {
+                let s = ip.to_string();
+                if !v6_eps.contains(&s) {
+                    v6_eps.push(s);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    let mut extra_rules = String::new();
+    if !v4_eps.is_empty() {
+        extra_rules.push_str(&format!(
+            "        ip daddr {{ {} }} accept\n",
+            v4_eps.join(", ")
+        ));
+    }
+    if !v6_eps.is_empty() {
+        extra_rules.push_str(&format!(
+            "        ip6 daddr {{ {} }} accept\n",
+            v6_eps.join(", ")
+        ));
+    }
+
+    let nft_script = format!(
+        "table inet airdeck_killswitch
+delete table inet airdeck_killswitch
+table inet airdeck_killswitch {{
+    chain output {{
+        type filter hook output priority filter - 5; policy drop;
+        oifname \"lo\" accept
+        oifname \"tun*\" accept
+        oifname \"wg*\" accept
+        meta mark {FWMARK_HEX} accept
+        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 }} accept
+        ip6 daddr {{ fe80::/10, fc00::/7, ff00::/8 }} accept
+        meta l4proto ipv6-icmp accept
+        ip daddr {{ 63.33.78.166, 54.93.175.114, 82.196.3.205, 63.33.116.50 }} tcp dport {{ 80, 443 }} accept
+        ip6 daddr 2a03:b0c0:0:1010::9b:c001 tcp dport {{ 80, 443 }} accept
+{extra_rules}        reject
+    }}
+}}
+"
+    );
+
+    if let Ok(mut child) = Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(nft_script.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
 fn reconcile(state: &mut DaemonState, flush_changed_sockets: bool) {
     let (active, wan) = sync_network_rules(!state.rules.is_empty());
     let (count, changed) = sync_processes(&state.rules);
     if flush_changed_sockets && !changed.is_empty() {
         close_stale_sockets_for_pids(&changed);
     }
+    sync_kill_switch(state.kill_switch, &state.allowed_vpn_ips);
     state.bypassed_pids = count;
     state.routing_active = active;
     state.wan_interface = wan;
@@ -561,7 +703,7 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                     });
                     st.rules.sort_by(|a, b| a.display_name.cmp(&b.display_name));
                 }
-                if let Err(e) = st.save_rules() {
+                if let Err(e) = st.save_config() {
                     HelperResponse::Error { message: e }
                 } else {
                     // Flush stale keep-alive sockets immediately when user toggles an app!
@@ -569,6 +711,31 @@ async fn handle_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
                     HelperResponse::Ok {
                         data: st.to_status(),
                     }
+                }
+            }
+            Ok(HelperRequest::SetKillSwitch { enabled }) => {
+                let mut st = state.lock().await;
+                st.kill_switch = enabled;
+                if let Err(e) = st.save_config() {
+                    HelperResponse::Error { message: e }
+                } else {
+                    sync_kill_switch(st.kill_switch, &st.allowed_vpn_ips);
+                    HelperResponse::Ok {
+                        data: st.to_status(),
+                    }
+                }
+            }
+            Ok(HelperRequest::SetVpnEndpoints { ips }) => {
+                let mut st = state.lock().await;
+                st.allowed_vpn_ips = ips
+                    .into_iter()
+                    .filter(|s| s.parse::<IpAddr>().is_ok())
+                    .collect();
+                if st.kill_switch {
+                    sync_kill_switch(true, &st.allowed_vpn_ips);
+                }
+                HelperResponse::Ok {
+                    data: st.to_status(),
                 }
             }
             Err(e) => HelperResponse::Error {
