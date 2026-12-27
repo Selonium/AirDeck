@@ -1,0 +1,69 @@
+# Maintainer: Selonium <me@selone.net>
+
+pkgname=airdeck
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust AirVPN client with Qt 6 / Kirigami 6 tray popover and seamless cgroup v2 split tunneling"
+arch=('x86_64' 'aarch64' 'armv7h' 'riscv64')
+url="https://github.com/Selonium/AirDeck"
+license=('GPL-3.0-or-later')
+depends=(
+    'dbus'
+    'gcc-libs'
+    'glibc'
+    'iproute2'
+    'kirigami'
+    'libxcb'
+    'nftables'
+    'qqc2-desktop-style'
+    'qt6-base'
+    'qt6-declarative'
+    'qt6-shadertools'
+    'qt6-svg'
+)
+makedepends=('cargo' 'cmake' 'gcc' 'lld' 'pkgconf')
+optdepends=(
+    'airvpn-suite: AirVPN Bluetit daemon and Goldcrest CLI'
+    'wireproxy: optional per-tab browser SOCKS5 proxy'
+)
+options=('!lto')
+install=airdeck.install
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/Selonium/AirDeck/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('d8cdd2fb320eb85d524dbe9c371fcd0908173b87500910c08d7dfcc590a0e7d0')
+
+prepare() {
+    cd "AirDeck-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "AirDeck-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    export QMAKE=/usr/bin/qmake6
+    cargo build --frozen --release
+}
+
+check() {
+    cd "AirDeck-${pkgver}"
+    export RUSTUP_TOOLCHAIN=stable
+    export QMAKE=/usr/bin/qmake6
+    cargo test --frozen -p airdeck-core
+}
+
+package() {
+    cd "AirDeck-${pkgver}"
+
+    install -Dm755 target/release/airdeck "$pkgdir/usr/bin/airdeck"
+    install -Dm755 target/release/airdeck-helper "$pkgdir/usr/bin/airdeck-helper"
+
+    sed 's|/usr/local/bin/|/usr/bin/|g' packaging/airdeck-helper.service \
+        | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/airdeck-helper.service"
+    sed 's|/usr/local/bin/|/usr/bin/|g' packaging/airdeck.desktop \
+        | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/airdeck.desktop"
+
+    install -Dm644 packaging/99-airdeck-unmanaged.conf \
+        "$pkgdir/usr/lib/NetworkManager/conf.d/99-airdeck-unmanaged.conf"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/${pkgname}/README.md"
+}

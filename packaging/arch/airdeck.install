@@ -1,0 +1,30 @@
+post_install() {
+    if systemctl is-active --quiet NetworkManager.service; then
+        systemctl reload NetworkManager.service 2>/dev/null || true
+    fi
+
+    echo "==> To finish setting up AirDeck:"
+    echo "    1. Enable the split-tunnel helper: sudo systemctl enable --now airdeck-helper.service"
+    echo "    2. Ensure AirVPN Suite's bluetit.service is running and your user is in the 'airvpn' group:"
+    echo "       sudo usermod -aG airvpn \$USER"
+    echo "    3. Log out and back in if you were just added to the 'airvpn' group."
+}
+
+post_upgrade() {
+    if systemctl is-active --quiet airdeck-helper.service; then
+        systemctl try-restart airdeck-helper.service 2>/dev/null || true
+    fi
+    if systemctl is-active --quiet NetworkManager.service; then
+        systemctl reload NetworkManager.service 2>/dev/null || true
+    fi
+}
+
+pre_remove() {
+    systemctl disable --now airdeck-helper.service 2>/dev/null || true
+}
+
+post_remove() {
+    if systemctl is-active --quiet NetworkManager.service; then
+        systemctl reload NetworkManager.service 2>/dev/null || true
+    fi
+}
