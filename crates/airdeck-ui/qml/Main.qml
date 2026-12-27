@@ -121,25 +121,32 @@ QQC2.ApplicationWindow {
                     position: QQC2.TabBar.Header
                     onCurrentIndexChanged: root.send({ cmd: "tab", value: ["vpn", "locations", "apps", "settings"][currentIndex] })
 
+                    readonly property real totalImplicit: tabVpn.implicitWidth + tabLocations.implicitWidth + tabApps.implicitWidth + tabSettings.implicitWidth
+                    readonly property real extraPerTab: Math.max(0, root.cardWidth - totalImplicit) / 4
+
                     QQC2.TabButton {
+                        id: tabVpn
                         text: "VPN"
                         icon.name: "network-vpn"
-                        width: root.cardWidth / 4
+                        width: Math.round(implicitWidth + tabs.extraPerTab)
                     }
                     QQC2.TabButton {
+                        id: tabLocations
                         text: "Locations"
                         icon.name: "globe"
-                        width: root.cardWidth / 4
+                        width: Math.round(implicitWidth + tabs.extraPerTab)
                     }
                     QQC2.TabButton {
+                        id: tabApps
                         text: (root.status.bypassCount || 0) > 0 ? "Apps (" + root.status.bypassCount + ")" : "Apps"
                         icon.name: "applications-all"
-                        width: root.cardWidth / 4
+                        width: Math.round(implicitWidth + tabs.extraPerTab)
                     }
                     QQC2.TabButton {
+                        id: tabSettings
                         text: "Settings"
                         icon.name: "configure"
-                        width: root.cardWidth / 4
+                        width: Math.max(implicitWidth, root.cardWidth - tabVpn.width - tabLocations.width - tabApps.width)
                     }
                 }
 
