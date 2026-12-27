@@ -44,7 +44,7 @@ makepkg -si
 
 ### Prebuilt Releases
 
-Download `airdeck-<version>-linux-<arch>.tar.gz` from [GitHub Releases](https://github.com/Selonium/AirDeck/releases) (`x86_64`, `aarch64`, `armv7`, `riscv64`, or `ppc64le`), then extract and run the installer:
+Download `airdeck-<version>-linux-<arch>.tar.gz` from [GitHub Releases](https://github.com/Selonium/AirDeck/releases) (`x86_64` or `aarch64`), then extract and run the installer:
 
 ```bash
 tar -xzf airdeck-<version>-linux-<arch>.tar.gz
