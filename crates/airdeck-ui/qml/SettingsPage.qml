@@ -11,6 +11,7 @@ QQC2.ScrollView {
 
     property int lastSavedSeq: -1
     onPayloadChanged: {
+        splitModeSwitch.checked = (payload.splitMode === "include")
         const seq = payload.savedSeq || 0
         if (lastSavedSeq >= 0 && seq !== lastSavedSeq) {
             savedMessage.visible = true
@@ -47,17 +48,34 @@ QQC2.ScrollView {
 
             QQC2.Switch {
                 Kirigami.FormData.label: "Kill switch:"
-                text: page.payload.splitMode === "include"
-                    ? "Block selected apps unless VPN is connected"
+                text: splitModeSwitch.checked
+                    ? "Block checked apps unless VPN is connected"
                     : "Block all internet unless VPN is connected"
                 checked: !!page.payload.killSwitch
                 onToggled: page.command({ cmd: "kill_switch", value: checked })
             }
-            QQC2.Switch {
-                Kirigami.FormData.label: "Split tunnel:"
-                text: "Only selected apps use the VPN"
-                checked: page.payload.splitMode === "include"
-                onToggled: page.command({ cmd: "split_mode", value: checked ? "include" : "exclude" })
+            ColumnLayout {
+                Kirigami.FormData.label: "Split tunnel mode:"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing / 2
+
+                QQC2.Switch {
+                    id: splitModeSwitch
+                    text: checked
+                        ? "Include mode (VPN only for checked apps)"
+                        : "Exclude mode (VPN by default)"
+                    checked: page.payload.splitMode === "include"
+                    onToggled: page.command({ cmd: "split_mode", value: checked ? "include" : "exclude" })
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    opacity: 0.7
+                    font: Kirigami.Theme.smallFont
+                    text: splitModeSwitch.checked
+                        ? "Everything uses your normal connection except apps checked in Apps."
+                        : "Everything uses the VPN except apps checked in Apps."
+                }
             }
             QQC2.ComboBox {
                 Kirigami.FormData.label: "Protocol:"
