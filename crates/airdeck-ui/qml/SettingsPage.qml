@@ -45,6 +45,7 @@ QQC2.ScrollView {
 
         Kirigami.FormLayout {
             Layout.fillWidth: true
+            wideMode: false
 
             QQC2.Switch {
                 Kirigami.FormData.label: "Kill switch:"

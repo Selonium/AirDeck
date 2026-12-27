@@ -284,23 +284,24 @@ async fn run_goldcrest_once(
 
     if combined.contains("not allowed")
         || combined.contains("Permission denied")
+        || combined.contains("refused by policy")
         || combined.contains("group")
     {
-        let user = std::env::var("USER").unwrap_or_else(|_| "selone".into());
-        let mut cmd = Command::new("sudo");
-        cmd.args(["-n", "-u", &user, "-g", "airvpn"]);
-        cmd.arg(&bin);
-        cmd.args(args);
-        if let Ok(out) = spawn_with_timeout(&mut cmd, timeout, cancel_gen).await {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success() {
-                return Ok(text);
+        if let Ok(user) = std::env::var("USER") {
+            let mut cmd = Command::new("sudo");
+            cmd.args(["-n", "-u", &user, "-g", "airvpn"]);
+            cmd.arg(&bin);
+            cmd.args(args);
+            if let Ok(out) = spawn_with_timeout(&mut cmd, timeout, cancel_gen).await {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if out.status.success() {
+                    return Ok(text);
+                }
             }
-            return Err(BluetitError::CommandFailed(clean_error_message(&text)));
         }
     }
 
@@ -312,6 +313,9 @@ async fn run_goldcrest_once(
 }
 
 fn clean_error_message(output: &str) -> String {
+    if output.contains("refused by policy") {
+        return "AirVPN D-Bus access denied. Make sure your user is in the 'airvpn' group, then log out and back in.".into();
+    }
     for line in output.lines().rev() {
         let l = line.trim();
         if l.contains("Invalid username or password") {
@@ -576,6 +580,17 @@ pub async fn disconnect_and_wait() -> Result<(), BluetitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_dbus_policy_refusal_cleanly() {
+        let msg = clean_error_message(
+            "DBusConnectorException: DBusConnector: request name error \"org.airvpn.client\" - Request to own name refused by policy",
+        );
+        assert_eq!(
+            msg,
+            "AirVPN D-Bus access denied. Make sure your user is in the 'airvpn' group, then log out and back in."
+        );
+    }
 
     #[test]
     fn parses_bluetit_status_parenthesized_city_country() {
