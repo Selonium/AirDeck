@@ -83,6 +83,38 @@ QQC2.ApplicationWindow {
         onActivated: root.hidePopover()
     }
 
+    // Native TabButton background/indicator with a centered icon+label row so every
+    // tab has identical icon-to-text spacing regardless of the active QStyle.
+    component NavTab: QQC2.TabButton {
+        id: navTab
+        required property string label
+        required property string iconName
+        readonly property real naturalWidth: labelRow.implicitWidth + Kirigami.Units.largeSpacing * 2
+
+        Accessible.name: label
+        padding: 0
+
+        contentItem: Item {
+            RowLayout {
+                id: labelRow
+                anchors.centerIn: parent
+                spacing: 6
+                opacity: navTab.checked || navTab.hovered ? 1.0 : 0.8
+
+                Kirigami.Icon {
+                    source: navTab.iconName
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    Layout.alignment: Qt.AlignVCenter
+                }
+                QQC2.Label {
+                    text: navTab.label
+                    Layout.alignment: Qt.AlignVCenter
+                }
+            }
+        }
+    }
+
     Rectangle {
         id: frame
         anchors.fill: parent
@@ -121,32 +153,32 @@ QQC2.ApplicationWindow {
                     position: QQC2.TabBar.Header
                     onCurrentIndexChanged: root.send({ cmd: "tab", value: ["vpn", "locations", "apps", "settings"][currentIndex] })
 
-                    readonly property real totalImplicit: tabVpn.implicitWidth + tabLocations.implicitWidth + tabApps.implicitWidth + tabSettings.implicitWidth
-                    readonly property real extraPerTab: Math.max(0, root.cardWidth - totalImplicit) / 4
+                    readonly property real totalNatural: tabVpn.naturalWidth + tabLocations.naturalWidth + tabApps.naturalWidth + tabSettings.naturalWidth
+                    readonly property real extraPerTab: Math.max(0, root.cardWidth - totalNatural) / 4
 
-                    QQC2.TabButton {
+                    NavTab {
                         id: tabVpn
-                        text: "VPN"
-                        icon.name: "network-vpn"
-                        width: Math.round(implicitWidth + tabs.extraPerTab)
+                        label: "VPN"
+                        iconName: "network-vpn"
+                        width: Math.round(naturalWidth + tabs.extraPerTab)
                     }
-                    QQC2.TabButton {
+                    NavTab {
                         id: tabLocations
-                        text: "Locations"
-                        icon.name: "globe"
-                        width: Math.round(implicitWidth + tabs.extraPerTab)
+                        label: "Locations"
+                        iconName: "globe"
+                        width: Math.round(naturalWidth + tabs.extraPerTab)
                     }
-                    QQC2.TabButton {
+                    NavTab {
                         id: tabApps
-                        text: (root.status.bypassCount || 0) > 0 ? "Apps (" + root.status.bypassCount + ")" : "Apps"
-                        icon.name: "applications-all"
-                        width: Math.round(implicitWidth + tabs.extraPerTab)
+                        label: (root.status.bypassCount || 0) > 0 ? "Apps (" + root.status.bypassCount + ")" : "Apps"
+                        iconName: "applications-all"
+                        width: Math.round(naturalWidth + tabs.extraPerTab)
                     }
-                    QQC2.TabButton {
+                    NavTab {
                         id: tabSettings
-                        text: "Settings"
-                        icon.name: "configure"
-                        width: Math.max(implicitWidth, root.cardWidth - tabVpn.width - tabLocations.width - tabApps.width)
+                        label: "Settings"
+                        iconName: "configure"
+                        width: Math.max(naturalWidth, root.cardWidth - tabVpn.width - tabLocations.width - tabApps.width)
                     }
                 }
 
