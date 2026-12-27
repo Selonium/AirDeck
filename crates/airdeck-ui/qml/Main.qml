@@ -19,6 +19,10 @@ QQC2.ApplicationWindow {
     title: "AirDeck"
     width: cardWidth
     height: cardHeight
+    minimumWidth: cardWidth
+    maximumWidth: cardWidth
+    minimumHeight: cardHeight
+    maximumHeight: cardHeight
     visible: false
     color: "transparent"
     background: Item {}
@@ -123,6 +127,13 @@ QQC2.ApplicationWindow {
         Kirigami.Theme.inherit: false
         color: Kirigami.Theme.backgroundColor
         radius: root.translucentTheme ? 0 : root.popupRadius
+
+        // Absorb empty-area clicks so styles like Breeze/Glass cannot start a window drag.
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+            onPressed: (mouse) => { mouse.accepted = true }
+        }
 
         Rectangle {
             id: clipMask

@@ -29,6 +29,11 @@
 
 namespace {
 
+QPoint s_lockedPos;
+bool s_hasLockedPos = false;
+bool s_placing = false;
+QQuickWindow *s_lockedWin = nullptr;
+
 // True when the KDE desktop Qt Quick Controls style (qqc2-desktop-style) is installed.
 // It draws every control through the active QStyle (Breeze, Kvantum, Fusion, ...) and the
 // user's colour scheme, so the app looks native on Plasma and stays themable elsewhere.
@@ -270,6 +275,21 @@ void configureX11Window(QQuickWindow *win)
                             states.data());
     }
 
+    const xcb_atom_t motifAtom = internAtom(conn, "_MOTIF_WM_HINTS");
+    if (motifAtom != XCB_ATOM_NONE) {
+        // MWM_HINTS_FUNCTIONS | MWM_HINTS_DECORATIONS (0x3); only MWM_FUNC_CLOSE (0x20),
+        // disabling move/resize while keeping frameless decorations (0).
+        const std::array<std::uint32_t, 5> hints = {{0x3, 0x20, 0x0, 0x0, 0x0}};
+        xcb_change_property(conn,
+                            XCB_PROP_MODE_REPLACE,
+                            xwin,
+                            motifAtom,
+                            motifAtom,
+                            32,
+                            static_cast<std::uint32_t>(hints.size()),
+                            hints.data());
+    }
+
     static WId s_shadowed = 0;
     if (s_shadowed != wid) {
         s_shadowed = wid;
@@ -376,6 +396,7 @@ std::int32_t airdeck_run()
     QApplication::setDesktopFileName(QStringLiteral("airdeck"));
 
     QApplication app(argc, argv);
+    app.setProperty("_kde_no_window_grab", true);
     app.setQuitOnLastWindowClosed(false);
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("network-vpn")));
 
@@ -475,7 +496,28 @@ void airdeck_place_at_tray(std::int32_t ax, std::int32_t ay, std::int32_t card_w
         posY = std::max(avail.top() + 4, panelTop - card_h - edgeGap);
     }
 
+    win->setProperty("_kde_no_window_grab", true);
+    if (s_lockedWin != win) {
+        s_lockedWin = win;
+        auto enforce = [win]() {
+            if (s_placing || !s_hasLockedPos || !win->isVisible()) {
+                return;
+            }
+            if (win->position() != s_lockedPos) {
+                s_placing = true;
+                win->setPosition(s_lockedPos);
+                s_placing = false;
+            }
+        };
+        QObject::connect(win, &QWindow::xChanged, win, enforce);
+        QObject::connect(win, &QWindow::yChanged, win, enforce);
+    }
+
+    s_placing = true;
+    s_lockedPos = QPoint(posX, posY);
+    s_hasLockedPos = true;
     win->setScreen(screen);
     win->setPosition(posX, posY);
+    s_placing = false;
     configureX11Window(win);
 }
