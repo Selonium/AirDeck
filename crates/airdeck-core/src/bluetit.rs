@@ -85,7 +85,10 @@ pub struct Credentials {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserPreferences {
+    #[serde(default)]
     pub last_connected_country: Option<String>,
+    #[serde(default)]
+    pub connect_on_boot: bool,
 }
 
 pub fn preferences_path() -> PathBuf {
@@ -93,6 +96,71 @@ pub fn preferences_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("airdeck")
         .join("preferences.json")
+}
+
+pub fn autostart_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("autostart")
+        .join("airdeck.desktop")
+}
+
+fn parse_autostart_enabled(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("Hidden=true")
+            || trimmed.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_start_on_boot_enabled() -> bool {
+    fs::read_to_string(autostart_path())
+        .ok()
+        .map(|s| parse_autostart_enabled(&s))
+        .unwrap_or(false)
+}
+
+fn resolve_autostart_exec() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        if s.starts_with("/usr/local/bin/") || s.starts_with("/usr/bin/") {
+            return s.into_owned();
+        }
+    }
+    "airdeck".into()
+}
+
+fn build_autostart_desktop(exec_bin: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=AirDeck\n\
+GenericName=AirVPN Client\n\
+Comment=Native AirVPN tray client\n\
+Exec={exec_bin} --tray\n\
+Icon=network-vpn\n\
+Terminal=false\n\
+Categories=Network;Security;\n\
+StartupWMClass=airdeck\n\
+X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+pub fn set_start_on_boot(enabled: bool) -> Result<(), std::io::Error> {
+    let path = autostart_path();
+    if enabled {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, build_autostart_desktop(&resolve_autostart_exec()))?;
+    } else if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
 }
 
 pub fn load_preferences() -> UserPreferences {
@@ -588,6 +656,24 @@ pub async fn disconnect_and_wait() -> Result<(), BluetitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deserializes_legacy_preferences_without_connect_on_boot() {
+        let prefs: UserPreferences =
+            serde_json::from_str(r#"{"last_connected_country":"NL"}"#).expect("should parse");
+        assert_eq!(prefs.last_connected_country.as_deref(), Some("NL"));
+        assert!(!prefs.connect_on_boot);
+    }
+
+    #[test]
+    fn builds_and_checks_autostart_desktop_entry() {
+        let entry = build_autostart_desktop("/usr/local/bin/airdeck");
+        assert!(entry.contains("Exec=/usr/local/bin/airdeck --tray"));
+        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(parse_autostart_enabled(&entry));
+        assert!(!parse_autostart_enabled("Hidden=true\n"));
+        assert!(!parse_autostart_enabled("X-GNOME-Autostart-enabled=false\n"));
+    }
 
     #[test]
     fn formats_dbus_policy_refusal_cleanly() {

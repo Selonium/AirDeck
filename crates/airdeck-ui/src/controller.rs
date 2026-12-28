@@ -11,8 +11,9 @@ use airdeck_core::account::{
 use airdeck_core::apps::{DesktopApp, discover_apps};
 use airdeck_core::bluetit::{
     ConnectionInfo, Credentials, UserPreferences, VpnProtocol, VpnState, connect_and_wait,
-    disconnect_and_wait, load_credentials, load_preferences, query_bluetit_stats, query_status,
-    query_user_info, save_credentials, save_preferences,
+    disconnect_and_wait, is_start_on_boot_enabled, load_credentials, load_preferences,
+    query_bluetit_stats, query_status, query_user_info, save_credentials, save_preferences,
+    set_start_on_boot,
 };
 use airdeck_core::diagnostics::{HealthSummary, check_health, collect_diagnostic_report};
 use airdeck_core::servers::{
@@ -85,6 +86,10 @@ struct Controller {
     protocol: VpnProtocol,
     kill_switch: bool,
     split_mode: SplitMode,
+    start_on_boot: bool,
+    connect_on_boot: bool,
+    pending_auto_connect: bool,
+    status_checked: bool,
     username: String,
     password: String,
     api_key: String,
@@ -220,6 +225,10 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         protocol: VpnProtocol::WireGuard,
         kill_switch: false,
         split_mode: SplitMode::Exclude,
+        start_on_boot: is_start_on_boot_enabled(),
+        connect_on_boot: prefs.connect_on_boot,
+        pending_auto_connect: prefs.connect_on_boot,
+        status_checked: false,
         username,
         password,
         api_key,
@@ -435,8 +444,10 @@ impl Controller {
                 if matches!(self.phase, Phase::Connecting { .. } | Phase::Disconnecting) {
                     return;
                 }
+                self.status_checked = true;
                 match polled {
                     VpnState::Connected(info) => {
+                        self.pending_auto_connect = false;
                         self.update_rates(&info);
                         self.remember_country_of(&info.server_name);
                         self.phase = Phase::Connected(info);
@@ -449,6 +460,7 @@ impl Controller {
                             _ => None,
                         };
                         self.phase = Phase::Disconnected { error: keep };
+                        self.maybe_auto_connect();
                     }
                     VpnState::Unavailable(reason) => {
                         if reason.contains("not primary owner") {
@@ -468,6 +480,7 @@ impl Controller {
                 self.countries = summarize_countries(&list);
                 self.servers = list;
                 self.spawn_probe();
+                self.maybe_auto_connect();
             }
             Event::ServersLoaded(Err(e)) => {
                 self.servers_loading = false;
@@ -587,11 +600,16 @@ impl Controller {
 
         match cmd {
             "connect" => {
+                self.pending_auto_connect = false;
                 let t = self.target.clone();
                 self.begin_connect(t);
             }
-            "disconnect" => self.begin_disconnect(),
+            "disconnect" => {
+                self.pending_auto_connect = false;
+                self.begin_disconnect();
+            }
             "pick" => {
+                self.pending_auto_connect = false;
                 let value = s("value");
                 let target = match s("kind").as_str() {
                     "country" => Target::Country(value),
@@ -657,6 +675,40 @@ impl Controller {
                 } else {
                     VpnProtocol::WireGuard
                 };
+            }
+            "start_on_boot" => {
+                let enabled = b("value");
+                match set_start_on_boot(enabled) {
+                    Ok(()) => {
+                        self.start_on_boot = enabled;
+                        self.settings_error = None;
+                        if !enabled && self.connect_on_boot {
+                            self.connect_on_boot = false;
+                            self.persist_preferences();
+                        }
+                    }
+                    Err(e) => {
+                        self.settings_error = Some(format!("Couldn't update startup setting: {e}"));
+                        self.start_on_boot = is_start_on_boot_enabled();
+                    }
+                }
+            }
+            "connect_on_boot" => {
+                let enabled = b("value");
+                if enabled && !self.start_on_boot {
+                    match set_start_on_boot(true) {
+                        Ok(()) => self.start_on_boot = true,
+                        Err(e) => {
+                            self.settings_error =
+                                Some(format!("Couldn't enable Start on boot: {e}"));
+                            self.start_on_boot = is_start_on_boot_enabled();
+                            return;
+                        }
+                    }
+                }
+                self.connect_on_boot = enabled;
+                self.persist_preferences();
+                self.settings_error = None;
             }
             "tab_proxy" => {
                 let enable = b("value");
@@ -752,7 +804,10 @@ impl Controller {
                             self.spawn_account_fetch(false);
                             self.spawn_stats_poll();
                         }
-                        "settings" => self.spawn_health_check(),
+                        "settings" => {
+                            self.start_on_boot = is_start_on_boot_enabled();
+                            self.spawn_health_check();
+                        }
                         _ => {}
                     }
                 }
@@ -767,6 +822,7 @@ impl Controller {
                         self.spawn_stats_poll();
                     }
                     "settings" => {
+                        self.start_on_boot = is_start_on_boot_enabled();
                         self.spawn_tab_proxy_poll();
                         self.spawn_health_check();
                     }
@@ -794,6 +850,7 @@ impl Controller {
                 self.popup_seq += 1;
             }
             TrayCommand::QuickConnect => {
+                self.pending_auto_connect = false;
                 let t = self
                     .last_country
                     .clone()
@@ -802,10 +859,14 @@ impl Controller {
                 self.begin_connect(t);
             }
             TrayCommand::ConnectCountry(cc) => {
+                self.pending_auto_connect = false;
                 self.target = Target::Country(cc.clone());
                 self.begin_connect(Target::Country(cc));
             }
-            TrayCommand::Disconnect => self.begin_disconnect(),
+            TrayCommand::Disconnect => {
+                self.pending_auto_connect = false;
+                self.begin_disconnect();
+            }
             TrayCommand::Quit => std::process::exit(0),
         }
     }
@@ -919,15 +980,35 @@ impl Controller {
         }
     }
 
+    fn persist_preferences(&self) {
+        save_preferences(&UserPreferences {
+            last_connected_country: self.last_country.clone(),
+            connect_on_boot: self.connect_on_boot,
+        });
+    }
+
+    fn maybe_auto_connect(&mut self) {
+        if !self.pending_auto_connect
+            || !self.status_checked
+            || self.servers.is_empty()
+            || !matches!(self.phase, Phase::Disconnected { .. })
+        {
+            return;
+        }
+        self.pending_auto_connect = false;
+        if !self.username.trim().is_empty() && !self.password.trim().is_empty() {
+            let t = self.target.clone();
+            self.begin_connect(t);
+        }
+    }
+
     fn remember_country(&mut self, cc: &str) {
         let cc = cc.trim().to_uppercase();
         if cc.is_empty() || self.last_country.as_deref() == Some(cc.as_str()) {
             return;
         }
-        self.last_country = Some(cc.clone());
-        save_preferences(&UserPreferences {
-            last_connected_country: Some(cc),
-        });
+        self.last_country = Some(cc);
+        self.persist_preferences();
     }
 
     fn sync_tray(&self) {
@@ -1225,6 +1306,8 @@ impl Controller {
         json!({
             "killSwitch": self.kill_switch,
             "splitMode": if self.split_mode == SplitMode::Include { "include" } else { "exclude" },
+            "startOnBoot": self.start_on_boot,
+            "connectOnBoot": self.connect_on_boot,
             "protocol": if self.protocol == VpnProtocol::OpenVpn { "openvpn" } else { "wireguard" },
             "username": self.username,
             "hasPassword": !self.password.is_empty(),

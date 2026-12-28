@@ -20,6 +20,8 @@ QQC2.ScrollView {
     onPayloadChanged: {
         killSwitch.checked = !!payload.killSwitch
         splitModeSwitch.checked = (payload.splitMode === "include")
+        startOnBootSwitch.checked = !!payload.startOnBoot
+        connectOnBootSwitch.checked = !!payload.connectOnBoot
         tabProxySwitch.checked = !!payload.tabProxyActive
 
         const seq = payload.diagnosticsSeq || 0
@@ -110,6 +112,50 @@ QQC2.ScrollView {
                     model: ["WireGuard", "OpenVPN"]
                     currentIndex: page.payload.protocol === "openvpn" ? 1 : 0
                     onActivated: (i) => page.command({ cmd: "protocol", value: i === 1 ? "openvpn" : "wireguard" })
+                }
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.bottomMargin: Kirigami.Units.smallSpacing
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                QQC2.Switch {
+                    id: startOnBootSwitch
+                    text: "Start on boot"
+                    checked: !!page.payload.startOnBoot
+                    onToggled: page.command({ cmd: "start_on_boot", value: checked })
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    opacity: 0.7
+                    font: Kirigami.Theme.smallFont
+                    text: "Launch AirDeck in the system tray at login."
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                QQC2.Switch {
+                    id: connectOnBootSwitch
+                    text: "Connect on boot"
+                    checked: !!page.payload.connectOnBoot
+                    onToggled: page.command({ cmd: "connect_on_boot", value: checked })
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    opacity: 0.7
+                    font: Kirigami.Theme.smallFont
+                    text: "Automatically connect to your preferred location on startup."
                 }
             }
 
