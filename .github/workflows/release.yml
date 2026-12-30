@@ -31,6 +31,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
@@ -130,6 +132,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
@@ -158,10 +162,47 @@ jobs:
           sha256sum airdeck-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TARGET_REF="refs/tags/${TAG}"
+          else
+            TARGET_REF="HEAD"
+          fi
+
+          PREV_TAG="$(git tag --sort=-v:refname | grep -Fxv "$TAG" | head -n1 || true)"
+
+          {
+            if [ -n "$PREV_TAG" ] && git rev-parse -q --verify "refs/tags/${PREV_TAG}" >/dev/null; then
+              echo "Changes since ${PREV_TAG}:"
+              git log --no-merges --pretty=format:"- %s" "${PREV_TAG}..${TARGET_REF}"
+              echo ""
+              echo ""
+              echo "Extract the tarball for your architecture and run \`./install.sh\`. Checksums are in \`SHA256SUMS.txt\`."
+              echo ""
+              echo "Compare: https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
+            else
+              git log --no-merges --pretty=format:"- %s" "${TARGET_REF}"
+              echo ""
+              echo ""
+              echo "Extract the tarball for your architecture and run \`./install.sh\`. Checksums are in \`SHA256SUMS.txt\`."
+              echo ""
+              echo "Commits: https://github.com/${REPO}/commits/${TAG}"
+            fi
+          } > /tmp/RELEASE_NOTES.md
+
+          cat /tmp/RELEASE_NOTES.md
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: AirDeck ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          files: dist/*
+          body_path: /tmp/RELEASE_NOTES.md
+          generate_release_notes: false
+          files: |
+            dist/airdeck-*.tar.gz
+            dist/SHA256SUMS.txt

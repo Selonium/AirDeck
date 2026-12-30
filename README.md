@@ -1,41 +1,32 @@
-<div align="center">
-
 # AirDeck
-
-*A clean, native Linux client for AirVPN*
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Selonium/AirDeck/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Selonium/AirDeck/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Selonium/AirDeck?style=flat-square)](https://github.com/Selonium/AirDeck/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](Cargo.toml)
 
-[Features](#features) • [Install](#install) • [Usage](#usage) • [Uninstall](#uninstall)
-
-</div>
-
-AirDeck is a Mullvad-style tray client for AirVPN on Linux that blends natively into KDE Plasma (and falls back cleanly on other desktops). Built with Rust, Qt 6 / Kirigami 6, and AirVPN's Bluetit daemon, it gives you fast location switching, one-click split tunneling, and a real kill switch without fighting terminal flags.
+A Linux tray client for AirVPN written in Rust with Qt 6 and Kirigami 6. It talks to AirVPN's `bluetit` daemon for VPN connections and uses `cgroup v2` plus `nftables` for per-app split tunneling. On KDE Plasma it follows the system style and color scheme, with a Qt Fusion fallback on other desktops.
 
 ## Features
 
-- **Easy Split Tunneling** — Simple toggle switches for running and installed apps, with both **Exclude mode** (selected apps bypass the VPN) and **Include mode** (only selected apps use the VPN). No terminal wrappers or restarting your browser.
-- **Smart Auto-Selection** — Automatically picks the lowest-load server in your chosen country, or the fastest country and lowest-load server overall.
-- **Country & Server List** — Browse and search 250+ AirVPN servers and countries, sorted by ping, server load, or name (cached for offline use).
-- **Kill Switch** — Optional always-on kill switch (off by default) that blocks internet access whenever the VPN is disconnected, while keeping LAN access and bypassed apps working.
-- **Tray Popover & Quick Connect** — Left-click the tray icon to open AirDeck above your taskbar; right-click for one-click Quick Connect to your last country or quick country switching. Runs in the background as a single instance.
-- **Native Desktop Look** — Automatically follows your KDE Plasma theme, colors, fonts, and icons (including glass/translucent themes), with a clean `Fusion` fallback on other desktop environments.
-- **Account Stats** — Dedicated Account page showing subscription days left, expiration date, device profiles, and live session stats (uptime, data transferred, peak speeds, tunnel cipher, endpoint, DNS), plus optional AirVPN API key support for viewing all active devices across your account.
-- **Flexible Settings** — Switch between WireGuard and OpenVPN, manage split tunnel mode and kill switch, and optionally toggle a local SOCKS5 proxy (`127.0.0.1:1080`) for routing individual browser tabs.
-
-AirDeck also installs a small NetworkManager rule so Plasma stops spamming `tun0` connect/disconnect popups while leaving normal Wi-Fi and Ethernet notifications alone.
+- tray popover that opens on left-click, with right-click quick connect to your last country and a country picker; runs as a single background instance
+- searchable list of AirVPN countries and servers, cached locally and sortable by ping, load, or name
+- automatic server selection picking the lowest-load server in your chosen country, or the lowest-ping country with the lowest-load server overall
+- per-app split tunneling with toggles for running and installed apps in exclude mode (checked apps bypass the VPN) or include mode (only checked apps use the VPN), without restarting the app
+- optional `nftables` kill switch (off by default) that blocks outbound internet when the VPN is down while keeping LAN access working
+- WireGuard and OpenVPN support, optional start on boot and connect on boot settings, and an optional local SOCKS5 proxy on `127.0.0.1:1080` via `wireproxy` for routing individual browser tabs
+- Account tab showing days left on your subscription, expiration date, device profiles, and current session stats, plus optional AirVPN API key support for listing active sessions on the account
+- Settings health checks for `bluetit`, the split-tunnel helper, and the `airvpn` group, with a button that copies a redacted diagnostic report to the clipboard
+- NetworkManager rule marking `tun0` unmanaged so Plasma stops showing repeated tunnel connect and disconnect notifications
 
 ## Requirements
 
-- **AirVPN Suite** with `bluetit` running, `goldcrest` installed, and your user in the `airvpn` group.
-- **Qt 6 / Kirigami 6**, `nftables`, and `iproute2` (plus optional `wireguard-tools` for live endpoint detection under the Kill Switch).
-- Optional: **`wireproxy`** if you want the per-tab browser SOCKS5 proxy.
+- AirVPN Suite with `bluetit` running, `goldcrest` installed, and your user in the `airvpn` group
+- Qt 6, Kirigami 6, `nftables`, and `iproute2` (plus optional `wireguard-tools` for live WireGuard endpoint detection under the kill switch)
+- optional `wireproxy` if you want to use the local browser tab SOCKS5 proxy
 
 ## Install
 
-### Arch / CachyOS (`PKGBUILD`)
+### Arch / CachyOS
 
 ```bash
 git clone https://github.com/Selonium/AirDeck.git
@@ -43,7 +34,7 @@ cd AirDeck/packaging/arch
 makepkg -si
 ```
 
-### Prebuilt Releases
+### Prebuilt releases
 
 Download `airdeck-<version>-linux-<arch>.tar.gz` from [GitHub Releases](https://github.com/Selonium/AirDeck/releases) (`x86_64` or `aarch64`), then extract and run the installer:
 
@@ -53,18 +44,18 @@ cd airdeck-<version>-linux-<arch>
 ./install.sh
 ```
 
-> [!NOTE]
-> `./install.sh` is included inside each extracted **prebuilt** release tarball — it is not at the root of a source checkout or GitHub's "Source code" archive. From a source checkout, use `./packaging/install.sh` instead. On rolling distros like Arch or CachyOS, prefer the `PKGBUILD` above so AirDeck links against your system Qt 6 version.
+Note: `./install.sh` only exists inside the extracted release tarball. From a git clone or GitHub source archive, run `./packaging/install.sh` instead. On rolling distributions like Arch or CachyOS, prefer the `PKGBUILD` above so AirDeck links against your system Qt 6 libraries.
 
-<details>
-<summary><b>Build from Source</b></summary>
+### Building from source
 
-**Arch / CachyOS dependencies:**
+Arch / CachyOS dependencies:
+
 ```bash
 sudo pacman -S rust qt6-base qt6-declarative qt6-shadertools qt6-svg kirigami qqc2-desktop-style libxcb dbus nftables iproute2 cmake lld gcc pkgconf
 ```
 
-**Debian 13+ / Ubuntu dependencies** (install current stable Rust via [rustup](https://rustup.rs/), since Debian 13's `apt` `cargo` is too old for `Cargo.lock`):
+Debian 13+ / Ubuntu dependencies (install current stable Rust via [rustup](https://rustup.rs/), since Debian 13's `apt` `cargo` is too old for `Cargo.lock`):
+
 ```bash
 sudo apt install build-essential cmake lld pkg-config curl ca-certificates \
   qt6-base-dev qt6-declarative-dev libxcb1-dev libdbus-1-dev libgl-dev \
@@ -72,33 +63,34 @@ sudo apt install build-essential cmake lld pkg-config curl ca-certificates \
   qml6-module-qtquick-effects nftables iproute2
 ```
 
-**Build & install:**
+Build and install:
+
 ```bash
 QMAKE=/usr/bin/qmake6 cargo test
 QMAKE=/usr/bin/qmake6 cargo build --release
 ./packaging/install.sh
 ```
 
-</details>
-
 ## Usage
 
-Only one AirDeck instance runs per session; launching it again raises the existing popover.
+Only one instance runs per session; running `airdeck` again raises the existing popover.
 
 ```bash
-airdeck                  # Launch and show (or raise the existing instance)
-airdeck --tray           # Start hidden in the system tray (alias: --minimized)
-airdeck --tab locations  # Open directly to vpn | locations | apps | account | settings
+airdeck                  # launch and show, or raise the running instance
+airdeck --tray           # start hidden in the tray (alias: --minimized)
+airdeck --tab locations  # open directly to vpn | locations | apps | account | settings
 ```
 
 ## Uninstall
 
-**Arch / CachyOS (`PKGBUILD`):**
+Arch / CachyOS (`PKGBUILD`):
+
 ```bash
 sudo pacman -R airdeck
 ```
 
-**Prebuilt release or source install:**
+Prebuilt release or source install:
+
 ```bash
 sudo systemctl disable --now airdeck-helper.service
 sudo rm -f /usr/local/bin/airdeck \
