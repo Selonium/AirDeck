@@ -116,6 +116,7 @@ struct Controller {
     popup_force_show: bool,
     initial_tab: i32,
     tick_count: u64,
+    last_tun_present: bool,
 
     sent: [String; 6],
 }
@@ -253,6 +254,7 @@ async fn run(tx: UnboundedSender<Event>, mut rx: UnboundedReceiver<Event>, qt: C
         popup_force_show: false,
         initial_tab,
         tick_count: 0,
+        last_tun_present: std::path::Path::new("/sys/class/net/tun0").exists(),
         sent: Default::default(),
     };
 
@@ -425,7 +427,12 @@ impl Controller {
 
             Event::Tick => {
                 self.tick_count = self.tick_count.wrapping_add(1);
-                if !matches!(self.phase, Phase::Connecting { .. } | Phase::Disconnecting) {
+                let tun_present = std::path::Path::new("/sys/class/net/tun0").exists();
+                let tun_changed = tun_present != self.last_tun_present;
+                self.last_tun_present = tun_present;
+                if !matches!(self.phase, Phase::Connecting { .. } | Phase::Disconnecting)
+                    && (self.window_visible || tun_changed || self.tick_count % 10 == 0)
+                {
                     self.spawn_status_poll();
                 }
                 if self.window_visible && self.active_tab == "apps" && self.tick_count % 5 == 0 {
